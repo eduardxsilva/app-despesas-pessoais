@@ -6681,16 +6681,43 @@ def _botao_detalhe(coluna, rotulo, chave):
         st.rerun()
 
 
-def _linha_composicao(titulo, detalhe, valor_txt, forte=False):
+def _html_sem_indentacao(html_txt):
+    """HTML de conteúdo em uma linha só, sem indentação.
+
+    HTML indentado dentro de st.markdown vira bloco de código
+    Markdown quando uma linha em branco (ex.: detalhe vazio)
+    interrompe o bloco HTML: as linhas seguintes, indentadas
+    com 4+ espaços, aparecem como código cru na tela. Juntar
+    tudo numa linha elimina a classe inteira do bug.
+    """
+    return " ".join(
+        linha.strip() for linha in str(html_txt).splitlines()
+        if linha.strip())
+
+
+def _markdown_html(html_txt, destino=None):
+    """st.markdown de HTML de conteúdo, sempre sem indentação."""
+    (destino or st).markdown(
+        _html_sem_indentacao(html_txt), unsafe_allow_html=True)
+
+
+def _html_linha_composicao(titulo, detalhe, valor_txt, forte=False):
+    """Linha de composição em HTML de uma linha só (testável)."""
     peso = "strong" if forte else "span"
-    st.markdown(
-        f"""<div class="linha-analise">
-              <div><{peso}>{html.escape(titulo)}</{peso}>
-              {('<br><span class="quando">'
-                + html.escape(detalhe) + '</span>') if detalhe else ''}
-              </div>
-              <div><strong>{html.escape(valor_txt)}</strong></div>
-            </div>""", unsafe_allow_html=True)
+    detalhe_html = (
+        '<br><span class="quando">'
+        + html.escape(str(detalhe)) + "</span>") if detalhe else ""
+    return (
+        '<div class="linha-analise">'
+        f"<div><{peso}>{html.escape(str(titulo))}</{peso}>"
+        f"{detalhe_html}</div>"
+        f"<div><strong>{html.escape(str(valor_txt))}</strong></div>"
+        "</div>")
+
+
+def _linha_composicao(titulo, detalhe, valor_txt, forte=False):
+    _markdown_html(
+        _html_linha_composicao(titulo, detalhe, valor_txt, forte))
 
 
 def _html_linha_compacta(titulo, detalhe, valor_txt, forte=False,
@@ -6732,8 +6759,7 @@ def _lista_compacta(linhas):
                              l.get("classe_valor", ""),
                              l.get("barra"))
         for l in linhas)
-    st.markdown(f'<div class="lista-compacta">{corpo}</div>',
-                unsafe_allow_html=True)
+    _markdown_html(f'<div class="lista-compacta">{corpo}</div>')
 
 
 def _linha_clicavel(titulo, detalhe, valor_txt, key,
@@ -6747,10 +6773,10 @@ def _linha_clicavel(titulo, detalhe, valor_txt, key,
     chave_limpa = re.sub(r"[^A-Za-z0-9_]", "_", str(key))[:80]
     with st.container(key=f"linha_clicavel_{chave_limpa}"):
         col_info, col_seta = st.columns([6, 1])
-        col_info.markdown(
+        _markdown_html(
             _html_linha_compacta(titulo, detalhe, valor_txt,
                                  classe_valor=classe_valor),
-            unsafe_allow_html=True)
+            destino=col_info)
         return col_seta.button(
             "›", key=key, width="stretch",
             help=f"Abrir detalhe de {titulo}")
@@ -7322,16 +7348,31 @@ def _painel_bolsos(lancamentos, ano, mes, mostra, prefixo,
             "adiantamento + salário", mostra(agregado["entra"]),
             forte=True)
         _linha_composicao(
-            "Comprometido nos dois bolsos", "",
+            "Comprometido nos dois bolsos",
+            "recorrentes, reservas, dívidas e pendentes com "
+            f"vencimento em {MESES_PT[ciclo['mes']-1]} de "
+            f"{ciclo['ano']} · item a item nos bolsos acima",
             mostra(agregado["comprometido"]), forte=True)
         _linha_composicao(
-            "Já saiu nos dois bolsos", "",
+            "Já saiu nos dois bolsos",
+            "lançamentos pagos de despesa e investimento em "
+            f"{MESES_PT[ciclo['mes']-1]} de {ciclo['ano']} · "
+            "toque num bolso acima para ver item a item",
             mostra(agregado["saiu"]), forte=True)
         _linha_composicao(
             "Sobra do ciclo",
             "entra − comprometido − já saiu, fechando com os "
             "dois bolsos acima", mostra(agregado["sobra"]),
             forte=True)
+        if agregado["saiu"] > agregado["entra"]:
+            st.caption(
+                "O já saiu passa do que entra neste mês porque "
+                "ele soma tudo que foi pago no mês, inclusive "
+                "com saldo acumulado de meses anteriores e "
+                "compras de cartão pagas agora. Não é erro de "
+                "conta: a sobra acima é entra menos "
+                "comprometido menos já saiu, e o detalhe item "
+                "a item está nos dois bolsos acima.")
         if ciclo["sem_data"]:
             st.caption(
                 "Fora dos bolsos por não ter data: "
@@ -7752,7 +7793,7 @@ def aba_visao(lancamentos, ano, mes):
     if tem_saldos:
         livre = resumo_r["saldo_livre"]
         classe = "cartao-saldo negativo" if livre < 0 else "cartao-saldo"
-        st.markdown(
+        _markdown_html(
             f"""<div class="{classe}">
                   <div class="rotulo">Saldo livre · disponível menos reservas</div>
                   <div class="valor">{mostra(livre)}</div>
@@ -7760,8 +7801,7 @@ def aba_visao(lancamentos, ano, mes):
                   {mostra(resumo_r['saldo_total'])} − reservado
                   {mostra(resumo_r['total_reservado'])} = livre
                   {mostra(livre)}</div>
-                </div>""",
-            unsafe_allow_html=True)
+                </div>""")
         if resumo_r["livre_negativo"]:
             st.error(
                 "As reservas ativas passam do saldo disponível "
@@ -7796,14 +7836,13 @@ def aba_visao(lancamentos, ano, mes):
                    f"mês {mostra(saldo_livre)}.")
     else:
         classe = "cartao-saldo negativo" if saldo_livre < 0 else "cartao-saldo"
-        st.markdown(
+        _markdown_html(
             f"""<div class="{classe}">
                   <div class="rotulo">Sobra do mês · {MESES_PT[mes-1]} de {ano}</div>
                   <div class="valor">{mostra(saldo_livre)}</div>
                   <div class="detalhe">Receitas {mostra(receitas)} · Despesas
                   {mostra(despesas)} · Investido {mostra(investimentos)}</div>
-                </div>""",
-            unsafe_allow_html=True)
+                </div>""")
         if resumo_r["total_reservado"] > 0:
             st.info(
                 f"Você tem {mostra(resumo_r['total_reservado'])} em "
@@ -9188,7 +9227,7 @@ def _linha_barra(nome, valor, percentual, detalhe=""):
     largura = max(min(percentual * 100, 100.0), 0.0)
     valor_txt = ("R$ •••••" if st.session_state.get("ocultar_valores")
                  else brl(valor))
-    st.markdown(
+    _markdown_html(
         f"""<div class="linha-analise">
               <div style="flex:1"><strong>{html.escape(str(nome))}</strong>
               <div class="barra-fundo"><div class="barra-preenchimento"
@@ -9196,7 +9235,7 @@ def _linha_barra(nome, valor, percentual, detalhe=""):
               <span class="quando">{percentual:.0%} do total
               {html.escape(detalhe)}</span></div>
               <div><strong>{valor_txt}</strong></div>
-            </div>""", unsafe_allow_html=True)
+            </div>""")
 
 
 def _mostra_valor():
@@ -9243,7 +9282,7 @@ def _secao_drilldown(lancamentos, filtro, inicio, fim, rotulo_periodo):
         origem = " · ".join(x for x in (
             str(lanc.get("banco") or ""),
             str(lanc.get("conta") or "")) if x)
-        st.markdown(
+        _markdown_html(
             f"""<div class="linha-analise">
                   <div><strong>{html.escape(mascarar_documentos(lanc['descricao']))}
                   </strong><br><span class="quando">{data_fmt} ·
@@ -9253,7 +9292,7 @@ def _secao_drilldown(lancamentos, filtro, inicio, fim, rotulo_periodo):
                   </span></div>
                   <div><strong>{sinal} {mostra(float(lanc['valor']))}
                   </strong></div>
-                </div>""", unsafe_allow_html=True)
+                </div>""")
     if len(itens) > 200:
         st.caption(f"Mostrando os 200 mais recentes de {len(itens)}. "
                    "Reduza o período para ver o restante.")
@@ -9465,14 +9504,14 @@ def _cartao_destino(destino, indice, lancamentos, mostra, prefixo,
             for lanc in itens[:50]:
                 data_fmt = date.fromisoformat(
                     str(lanc["data"])[:10]).strftime("%d/%m/%Y")
-                st.markdown(
+                _markdown_html(
                     f"""<div class="linha-analise"><div>
                     <strong>{html.escape(mascarar_documentos(lanc['descricao']))}</strong><br>
                     <span class="quando">{data_fmt} ·
                     {html.escape(str(lanc['categoria']))}</span>
                     </div><div><strong>-
                     {mostra(float(lanc['valor']))}</strong></div>
-                    </div>""", unsafe_allow_html=True)
+                    </div>""")
             if len(itens) > 50:
                 st.caption(f"Mostrando os 50 mais recentes de "
                            f"{len(itens)}.")
@@ -10973,11 +11012,11 @@ def _cartao_insight(insight):
         # Ocultar valores cobre também os números dos insights
         # (incluindo reservas e saldo livre citados no texto).
         detalhe = re.sub(r"-?R\$ [\d.]+,\d{2}", "R$ •••••", detalhe)
-    st.markdown(
+    _markdown_html(
         f"""<div class="linha-analise"><div>
         <strong>{html.escape(insight['titulo'])}</strong><br>
         <span class="quando">{html.escape(detalhe)}</span>
-        </div></div>""", unsafe_allow_html=True)
+        </div></div>""")
 
 
 def secao_dashboard_extra(lancamentos, ano, mes):
