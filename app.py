@@ -1,0 +1,12010 @@
+# -*- coding: utf-8 -*-
+"""
+Minhas Despesas — controle financeiro pessoal (mobile-first, Streamlit).
+
+Uso: iPhone via atalho na tela inicial (Safari > Compartilhar >
+Adicionar à Tela de Início), hospedado no Streamlit Community Cloud.
+
+Persistência:
+- Sem secrets: SQLite local (despesas.db). No Streamlit Cloud o disco é
+  efêmero: os dados podem se perder em reinicializações. Exporte o CSV.
+- Com SUPABASE_URL e SUPABASE_KEY em st.secrets: os lançamentos vão para
+  a tabela "lancamentos" do Supabase (REST), que é permanente.
+  Recorrentes/categorias são recriadas a partir dos valores iniciais.
+- APP_PASSWORD_HASH em st.secrets (recomendado) ou APP_PASSWORD
+  (compatibilidade): exige senha para abrir o app. Gere o hash com
+  gerar_hash.py e nunca guarde a senha em si.
+- Valores pessoais (salário, recorrentes, limites, pontuais, dívidas
+  iniciais) NÃO vivem no código: vêm da configuração pessoal salva no
+  banco (tabela configuracao/meta) ou do secret CONFIG_PESSOAL_JSON.
+"""
+
+import base64
+import calendar
+import csv
+import hashlib
+import inspect
+import html
+import math
+import re
+import time
+import hmac
+import unicodedata
+import io
+import json
+import os
+import sqlite3
+import urllib.request
+import urllib.error
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
+import urllib.parse
+
+import pandas as pd
+import streamlit as st
+
+# --------------------------------------------------------------------------
+# Constantes e dados iniciais (editáveis no próprio app)
+# --------------------------------------------------------------------------
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(APP_DIR, "despesas.db")
+ICONE_PATH = os.path.join(APP_DIR, "icone.png")
+
+# Valores pessoais NÃO ficam no código: o
+# histórico do Git é permanente. Eles vivem na configuração pessoal
+# salva no banco (Supabase tabela "configuracao" ou meta local) ou,
+# para migração, no secret CONFIG_PESSOAL_JSON. Abaixo só há
+# estruturas genéricas zeradas e nomes de categorias comuns.
+MESES_PT = ["janeiro", "fevereiro", "março", "abril", "maio", "junho",
+            "julho", "agosto", "setembro", "outubro", "novembro",
+            "dezembro"]
+
+TIPOS = ["despesa", "receita", "investimento"]
+PAGAMENTOS = ["Pix", "Débito", "Crédito", "Dinheiro", "Boleto",
+              "Desconto em folha", "VR/VA", "Outro"]
+
+CATEGORIAS_GENERICAS = [
+    "Moradia", "Contas e serviços", "Saúde", "Transporte",
+    "Alimentação", "Dívidas e parcelas", "Lazer", "Compras",
+    "Pix e transferências", "Fatura e boleto", "Tarifas e juros",
+    "Assinaturas", "Saque", "Outros", "Salário e renda",
+    "Investimentos", "Banco",
+]
+
+STATUS_DIVIDA = ["negativada", "em negociação", "acordada", "quitada",
+                 "em aberto"]
+STATUS_RESERVA = ["ativa", "usada"]
+# Classificação de contas sincronizadas: nem todo saldo que a API
+# devolve é dinheiro livre (ex.: fatura com limite garantido aparece
+# como "saldo" da conta). Só "disponivel" entra no saldo livre.
+CLASSES_CONTA = {
+    "disponivel": "Saldo disponível",
+    "nao_livre": "Não é saldo livre",
+    "cheque_especial": "Cheque especial",
+    "ignorar": "Ignorar",
+}
+MOTIVOS_NAO_LIVRE = [
+    "Fatura / limite garantido",
+    "Dinheiro de terceiro",
+    "Conta de garantia",
+    "Outro",
+]
+CATEGORIAS_DISCRICIONARIAS = ["Lazer", "Compras", "Alimentação", "Outros",
+                              "Banco"]
+
+CONFIG_PADRAO = {
+    "liquido_padrao": 0.0,        # salário líquido mensal
+    "liquido_especial": {},       # {"2027-01": valor} meses diferentes
+    "vr_mensal": 0.0,
+    "adiantamento": 0.0,
+    # Dois bolsos: adiantamento entra no dia_adiantamento e cobre
+    # vencimentos até o dia_corte_bolso; o salário (líquido menos
+    # adiantamento) entra no último dia útil e cobre o resto.
+    "dia_adiantamento": 15,
+    "dia_corte_bolso": 20,
+    # Saldo projetado: compromissos com vencimento até este dia
+    # já descontam na abertura da janela do adiantamento (virada
+    # anterior); exceções por período podem mover a data em que
+    # um grupo de vencimentos passa a descontar. Sem exceção
+    # pré-preenchida: é configuração do dono, na tela.
+    "dia_limite_desconto_adiantamento": 16,
+    "excecoes_desconto": [],  # {inicio,fim,inicio_desconto,descricao}
+    "tesouro_mensal": 0.0,
+    "tesouro_inicio": None,       # "2027-02" ou null
+    "categorias": {nome: 0.0 for nome in CATEGORIAS_GENERICAS},
+    "recorrentes": [],            # {nome,categoria,valor,dia,tipo,pagamento}
+    "pontuais": [],               # {data,categoria,descricao,valor,pagamento}
+    "dividas_iniciais": [],       # semeadas uma vez se a lista estiver vazia
+}
+
+# Limites de validação (defesa contra entrada maliciosa/quebrada)
+VALOR_MAXIMO = 1_000_000.00
+TEXTO_MAXIMO = 120
+CSV_TAMANHO_MAXIMO = 1_000_000      # bytes
+CSV_LINHAS_MAXIMAS = 5000
+# Teto de segurança da leitura completa (em memória). O PostgREST do
+# Supabase corta cada resposta em 1000 linhas por padrão (max rows),
+# mesmo com limit maior: por isso toda listagem pagina de verdade
+# (limit/offset em laço, páginas de PAGINA_SUPABASE) até esgotar.
+# Se um teto destes for atingido, a tela declara o truncamento e
+# quantos registros ficaram de fora; parcial nunca vira "total".
+LISTAGEM_MAXIMA = 20000
+PAGINA_SUPABASE = 1000
+LEITURA_MAXIMA_SECUNDARIA = 5000  # dívidas, reservas, metas
+
+
+def _texto_seguro(texto, maximo=TEXTO_MAXIMO):
+    """Remove caracteres de controle, corta no tamanho máximo."""
+    texto = re.sub(r"[\x00-\x1f\x7f]", " ", str(texto or "")).strip()
+    return texto[:maximo]
+
+
+_RE_CPF = re.compile(r"\b\d{3}[.\s]\d{3}[.\s]\d{3}[-\s]\d{2}\b")
+_RE_CNPJ = re.compile(
+    r"\b\d{2}[.\s]\d{3}[.\s]\d{3}[/\s]\d{4}[-\s]\d{2}\b")
+# Sequências longas de dígitos (com separadores) são documento, conta
+# ou protocolo: não precisam ficar gravadas em claro na descrição.
+_RE_NUMERO_LONGO = re.compile(r"\b\d[\d.\-/ ]{7,}\d\b")
+_RE_DIGITOS = re.compile(r"\b\d{9,}\b")
+
+
+def mascarar_documentos(texto):
+    """Mascara CPF/CNPJ e números longos em texto livre.
+
+    Aplicado ao importar/gravar e também ao exibir/exportar, para
+    descrições antigas já gravadas não vazarem documento completo.
+    """
+    texto = str(texto or "")
+    texto = _RE_CNPJ.sub("**.***.***/****-**", texto)
+    texto = _RE_CPF.sub("***.***.***-**", texto)
+
+    def _mascara_longo(achado):
+        digitos = re.sub(r"\D", "", achado.group(0))
+        if len(digitos) < 9:
+            return achado.group(0)
+        return "***" + digitos[-2:]
+
+    texto = _RE_NUMERO_LONGO.sub(_mascara_longo, texto)
+    texto = _RE_DIGITOS.sub(lambda m: "***" + m.group(0)[-2:], texto)
+    return texto
+
+
+def validar_lancamento(data_iso, tipo, categoria, descricao, valor,
+                       pagamento):
+    """Valida e normaliza um lançamento. Levanta ValueError se inválido."""
+    if tipo not in TIPOS:
+        raise ValueError("tipo inválido")
+    data = date.fromisoformat(str(data_iso)[:10])  # ValueError se inválida
+    if not (2020 <= data.year <= 2100):
+        raise ValueError("data fora da faixa aceita")
+    valor = float(valor)
+    if not math.isfinite(valor) or valor <= 0 or valor > VALOR_MAXIMO:
+        raise ValueError("valor inválido")
+    descricao = mascarar_documentos(_texto_seguro(descricao))
+    if not descricao:
+        raise ValueError("descrição vazia")
+    categoria = _texto_seguro(categoria, 60) or "Outros"
+    pagamento = _texto_seguro(pagamento, 40) or "Pix"
+    return data.isoformat(), tipo, categoria, descricao, round(valor, 2), pagamento
+
+
+def _valor_opcional(valor, teto=VALOR_MAXIMO):
+    """Valor monetário opcional: 0 = desconhecido. Rejeita NaN/infinito."""
+    valor = float(valor or 0)
+    if not math.isfinite(valor) or valor < 0 or valor > teto:
+        raise ValueError("valor inválido")
+    return round(valor, 2)
+
+
+def validar_divida(credor, valor_original, valor_atual, data_negativacao,
+                   status, parcelas_total, parcelas_pagas, valor_parcela,
+                   vencimento, observacao, origem="manual",
+                   origem_chave=None, banco="", conta="",
+                   tipo_automatica="", oculta=0, atualizado_em=None):
+    """Valida e normaliza uma dívida. Levanta ValueError se inválida."""
+    credor = _texto_seguro(credor, 80)
+    if not credor:
+        raise ValueError("credor vazio")
+    if status not in STATUS_DIVIDA:
+        raise ValueError("status inválido")
+    def _data_opcional(valor):
+        if not valor:
+            return None
+        d = date.fromisoformat(str(valor)[:10])
+        if not (2020 <= d.year <= 2100):
+            raise ValueError("data fora da faixa aceita")
+        return d.isoformat()
+    parcelas_total = int(parcelas_total or 0)
+    parcelas_pagas = int(parcelas_pagas or 0)
+    if not (0 <= parcelas_pagas <= parcelas_total <= 600):
+        raise ValueError("parcelas inválidas")
+    if origem not in ("manual", "automatica"):
+        raise ValueError("origem inválida")
+    if tipo_automatica not in ("", "saldo_negativo", "fatura",
+                               "fatura_cartao"):
+        raise ValueError("tipo automática inválido")
+    return {
+        "credor": credor,
+        "valor_original": _valor_opcional(valor_original),
+        "valor_atual": _valor_opcional(valor_atual),
+        "data_negativacao": _data_opcional(data_negativacao),
+        "status": status,
+        "parcelas_total": parcelas_total,
+        "parcelas_pagas": parcelas_pagas,
+        "valor_parcela": _valor_opcional(valor_parcela),
+        "vencimento": _data_opcional(vencimento),
+        "observacao": mascarar_documentos(_texto_seguro(observacao, 300)),
+        # Automáticas (saldo negativo/fatura vindos da sincronização):
+        # origem_chave liga à conta mascarada e evita duplicar.
+        "origem": origem,
+        "origem_chave": (_texto_seguro(origem_chave, 160).lower()
+                         or None),
+        "banco": _texto_seguro(banco, 60),
+        "conta": mascarar_documentos(_texto_seguro(conta, 80)),
+        "tipo_automatica": tipo_automatica,
+        "oculta": 1 if int(oculta or 0) else 0,
+        "atualizado_em": _data_opcional(atualizado_em),
+    }
+
+
+def validar_reserva(nome, valor, banco="", data_prevista=None,
+                    observacao="", status="ativa"):
+    """Valida e normaliza uma reserva (dinheiro já comprometido).
+
+    Reserva é dinheiro que existe nas contas mas já tem destino:
+    não entra no saldo livre. Levanta ValueError se inválida.
+    """
+    nome = mascarar_documentos(_texto_seguro(nome, 80))
+    if not nome:
+        raise ValueError("dê um nome/destino à reserva")
+    valor = _valor_opcional(valor)
+    if valor <= 0:
+        raise ValueError("o valor da reserva precisa ser maior que zero")
+    if status not in STATUS_RESERVA:
+        raise ValueError("status inválido")
+    data_iso = None
+    if data_prevista:
+        d = date.fromisoformat(str(data_prevista)[:10])
+        if not (2020 <= d.year <= 2100):
+            raise ValueError("data fora da faixa aceita")
+        data_iso = d.isoformat()
+    return {
+        "nome": nome,
+        "valor": valor,
+        "banco": mascarar_documentos(_texto_seguro(banco, 80)),
+        "data_prevista": data_iso,
+        "observacao": mascarar_documentos(_texto_seguro(observacao, 300)),
+        "status": status,
+    }
+
+
+def celula_csv_segura(valor):
+    """Neutraliza formula injection em CSV (OWASP): células de texto que
+    começam com =, +, -, @, tab, CR, LF ou variantes full-width recebem
+    apóstrofo na frente para a planilha ler como texto, não fórmula."""
+    if not isinstance(valor, str):
+        return valor
+    if valor[:1] in ("=", "+", "-", "@", "\t", "\r", "\n",
+                     "＝", "＋", "－", "＠"):
+        return "'" + valor
+    return valor
+
+
+def texto_md(texto):
+    """Escapa texto do usuário para exibição em Markdown sem injetar
+    HTML, links ou imagens."""
+    escapado = html.escape(str(texto or ""))
+    for caractere in ("\\", "`", "*", "_", "[", "]"):
+        escapado = escapado.replace(caractere, "\\" + caractere)
+    return escapado
+
+
+def brl(valor: float) -> str:
+    """Formata em reais: R$ 1.234,56 (negativo: -R$ 1.234,56)."""
+    sinal = "-" if valor < 0 else ""
+    texto = f"{abs(valor):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"{sinal}R$ {texto}"
+
+
+def liquido_do_mes(ano: int, mes: int) -> float:
+    config = carregar_config()
+    especial = config["liquido_especial"].get(f"{ano:04d}-{mes:02d}")
+    if especial is not None:
+        return float(especial)
+    return float(config["liquido_padrao"])
+
+
+# --------------------------------------------------------------------------
+# Camada de dados
+# --------------------------------------------------------------------------
+
+def _secret(nome):
+    try:
+        return st.secrets.get(nome)
+    except Exception:
+        return None
+
+
+SUPABASE_URL = _secret("SUPABASE_URL")
+SUPABASE_KEY = _secret("SUPABASE_KEY")
+# Menor privilégio: com SUPABASE_JWT (token assinado com o
+# JWT secret do projeto, claim role=app_despesas) e SUPABASE_KEY sendo
+# a chave publishable/anon, o PostgREST assume o papel restrito às
+# tabelas do app. Sem SUPABASE_JWT, mantém o comportamento atual com
+# a chave secreta (service_role). Passo a passo no README e SQL em
+# docs/supabase-menor-privilegio.sql.
+SUPABASE_JWT = _secret("SUPABASE_JWT")
+# Só envia a chave para o domínio oficial do Supabase, via https.
+USA_SUPABASE = bool(
+    SUPABASE_URL and SUPABASE_KEY
+    and re.fullmatch(r"https://[a-z0-9-]+\.supabase\.co/?",
+                     str(SUPABASE_URL).strip()))
+
+
+class _ConexaoLocal(sqlite3.Connection):
+    """Conexão local que invalida o cache de leitura ao gravar.
+
+    Qualquer commit de escrita (lançamento, dívida, reserva,
+    configuração, sincronização) limpa o cache de sessão na
+    hora: a próxima leitura vem do banco, nunca dado velho
+    depois de uma escrita do próprio app.
+    """
+
+    def commit(self):
+        super().commit()
+        if not _SUPRIMIR_INVALIDACAO[0]:
+            invalidar_cache_dados()
+
+
+_SUPRIMIR_INVALIDACAO = [False]
+
+
+def conectar():
+    conn = sqlite3.connect(DB_PATH, factory=_ConexaoLocal)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def criar_tabelas_locais():
+    conn = conectar()
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS lancamentos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            data TEXT NOT NULL,
+            tipo TEXT NOT NULL,
+            categoria TEXT NOT NULL,
+            descricao TEXT NOT NULL,
+            valor REAL NOT NULL,
+            pagamento TEXT DEFAULT 'Pix',
+            recorrente INTEGER DEFAULT 0,
+            pago INTEGER DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS recorrentes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome TEXT NOT NULL,
+            categoria TEXT NOT NULL,
+            valor REAL NOT NULL,
+            dia INTEGER NOT NULL,
+            tipo TEXT NOT NULL DEFAULT 'despesa',
+            pagamento TEXT DEFAULT 'Pix',
+            ativa INTEGER DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS categorias (
+            nome TEXT PRIMARY KEY,
+            limite REAL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS dividas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            credor TEXT NOT NULL,
+            valor_original REAL DEFAULT 0,
+            valor_atual REAL DEFAULT 0,
+            data_negativacao TEXT,
+            status TEXT NOT NULL DEFAULT 'negativada',
+            parcelas_total INTEGER DEFAULT 0,
+            parcelas_pagas INTEGER DEFAULT 0,
+            valor_parcela REAL DEFAULT 0,
+            vencimento TEXT,
+            observacao TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS meta (
+            chave TEXT PRIMARY KEY,
+            valor TEXT
+        );
+        CREATE TABLE IF NOT EXISTS metas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome TEXT NOT NULL,
+            valor_alvo REAL NOT NULL DEFAULT 0,
+            valor_acumulado REAL NOT NULL DEFAULT 0,
+            contribuicao_mensal REAL NOT NULL DEFAULT 0,
+            prazo TEXT,
+            excluido_em TEXT
+        );
+        CREATE TABLE IF NOT EXISTS reservas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome TEXT NOT NULL,
+            valor REAL NOT NULL DEFAULT 0,
+            banco TEXT DEFAULT '',
+            data_prevista TEXT,
+            observacao TEXT DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'ativa',
+            excluido_em TEXT
+        );
+        CREATE TABLE IF NOT EXISTS auditoria (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            quando TEXT NOT NULL,
+            acao TEXT NOT NULL,
+            detalhe TEXT DEFAULT ''
+        );
+        """
+    )
+    colunas = [l[1] for l in conn.execute("PRAGMA table_info(lancamentos)")]
+    # Migrações aditivas (compatíveis com dados existentes):
+    # origem_id = deduplicação Pluggy/CSV; banco/conta = instituição e
+    # conta mascarada de origem; transferencia_interna/grupo = par de
+    # transferência entre contas do próprio dono, fora da análise.
+    for coluna, tipo_sql in (("origem_id", "TEXT"), ("banco", "TEXT"),
+                             ("conta", "TEXT"),
+                             ("transferencia_interna", "INTEGER DEFAULT 0"),
+                             ("transferencia_grupo", "TEXT"),
+                             ("categoria_manual", "INTEGER DEFAULT 0"),
+                             ("excluido_em", "TEXT")):
+        if coluna not in colunas:
+            conn.execute(
+                f"ALTER TABLE lancamentos ADD COLUMN {coluna} {tipo_sql}")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_lanc_origem"
+                 " ON lancamentos(origem_id) WHERE origem_id IS NOT NULL")
+    colunas_div = [l[1] for l in conn.execute("PRAGMA table_info(dividas)")]
+    for coluna, tipo_sql in (("excluido_em", "TEXT"),
+                             ("origem", "TEXT DEFAULT 'manual'"),
+                             ("origem_chave", "TEXT"),
+                             ("banco", "TEXT DEFAULT ''"),
+                             ("conta", "TEXT DEFAULT ''"),
+                             ("tipo_automatica", "TEXT DEFAULT ''"),
+                             ("oculta", "INTEGER DEFAULT 0"),
+                             ("atualizado_em", "TEXT")):
+        if coluna not in colunas_div:
+            conn.execute(
+                f"ALTER TABLE dividas ADD COLUMN {coluna} {tipo_sql}")
+    conn.commit()
+    conn.close()
+    # Sementes vêm da configuração pessoal (banco/secret), não do código.
+    config = carregar_config()
+    conn = conectar()
+    if conn.execute("SELECT COUNT(*) FROM categorias").fetchone()[0] == 0:
+        conn.executemany("INSERT INTO categorias (nome, limite) VALUES (?, ?)",
+                         list(config["categorias"].items()))
+    if conn.execute("SELECT COUNT(*) FROM recorrentes").fetchone()[0] == 0:
+        conn.executemany(
+            "INSERT INTO recorrentes (nome, categoria, valor, dia, tipo, pagamento)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            [(r["nome"], r["categoria"], r["valor"], r["dia"], r["tipo"],
+              r["pagamento"]) for r in config["recorrentes"]])
+    # Semeia as dívidas conhecidas uma única vez (flag em meta): se o
+    # dono apagar todas, elas não voltam sozinhas.
+    if not conn.execute("SELECT 1 FROM meta WHERE chave = 'dividas_semeadas'"
+                        ).fetchone():
+        for divida in config["dividas_iniciais"]:
+            conn.execute(
+                "INSERT INTO dividas (credor, valor_original, valor_atual,"
+                " data_negativacao, status, observacao)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (divida["credor"], divida["valor_original"],
+                 divida["valor_atual"], divida["data_negativacao"],
+                 divida["status"], divida["observacao"]))
+        conn.execute("INSERT INTO meta (chave, valor)"
+                     " VALUES ('dividas_semeadas', '1')")
+    conn.commit()
+    conn.close()
+
+
+# ---- Supabase REST (somente lançamentos) ----
+
+RESPOSTA_MAXIMA = 5_000_000  # bytes; protege contra resposta gigante
+
+
+def _ler_limitado(resp):
+    bruto = resp.read(RESPOSTA_MAXIMA + 1)
+    if len(bruto) > RESPOSTA_MAXIMA:
+        raise ValueError("resposta grande demais")
+    return bruto.decode("utf-8")
+
+
+_RE_CAMINHO_API = re.compile(r"[A-Za-z0-9_\-./?=&%+,;:()*'!~@]+")
+_TABELAS_SUPABASE = ("lancamentos", "dividas", "configuracao",
+                     "auditoria", "metas", "reservas")
+# Avisos de degradação (tabela/coluna opcional ausente, banco
+# inacessível): a tela principal mostra e continua, nunca cai.
+AVISOS_DADOS = []
+
+
+def _avisar_dados(mensagem):
+    if mensagem not in AVISOS_DADOS:
+        AVISOS_DADOS.append(mensagem)
+
+
+# ---- Cache de leitura da sessão (desempenho) ----
+# O Streamlit reexecuta o script inteiro a cada clique. Sem
+# cache, cada clique relia tudo do Supabase (lançamentos
+# paginados de 1000 em 1000, dívidas, reservas, metas e cinco
+# chaves de configuração, em requisições sequenciais) e
+# recomputava análises sobre milhares de lançamentos.
+# Agora: leitura fica em cache na sessão com TTL curto,
+# invalidação imediata em qualquer escrita do próprio app
+# (commit local ou requisição não-GET ao Supabase) e botão
+# "Atualizar dados". A idade do dado em cache é declarada na
+# tela; dado velho nunca é apresentado como atual.
+CACHE_TTL_SEGUNDOS = 120
+
+
+def _cache_ativo():
+    """Cache só dentro do runtime do Streamlit (ou forçado em
+    teste): fora dele, cada chamada lê de verdade."""
+    try:
+        if st.session_state.get("_cache_forcar"):
+            return True
+    except Exception:
+        pass
+    try:
+        return bool(st.runtime.exists())
+    except Exception:
+        return False
+
+
+def _cache_sessao():
+    return st.session_state.setdefault("_cache_dados", {})
+
+
+def versao_dados():
+    try:
+        return int(st.session_state.get("_versao_dados", 0))
+    except Exception:
+        return 0
+
+
+def invalidar_cache_dados():
+    """Limpa leituras e computações memoizadas e sobe a versão."""
+    try:
+        st.session_state["_cache_dados"] = {}
+        st.session_state["_memo_computacoes"] = {}
+        st.session_state["_fingerprints"] = {}
+        st.session_state["_versao_dados"] = versao_dados() + 1
+    except Exception:
+        pass
+    # Caches de módulo das chaves de configuração também caem:
+    # dentro do mesmo rerun eles já foram lidos, no próximo
+    # rerun o módulo renasce, mas escrita+leitura no mesmo
+    # clique precisa enxergar o valor novo.
+    for cache in (_CONFIG_CACHE, _REGRAS_CACHE, _NOMES_BANCOS_CACHE,
+                  _CLASSIFICACAO_CACHE, _DESTINOS_CACHE):
+        try:
+            cache.update(dados=None, config=None, origem=None)
+        except Exception:
+            pass
+
+
+def _cache_obter(chave):
+    """(valor, idade_segundos) ou None se ausente/vencido."""
+    if not _cache_ativo():
+        return None
+    entrada = _cache_sessao().get(chave)
+    if not entrada:
+        return None
+    idade = time.time() - entrada[0]
+    if idade > CACHE_TTL_SEGUNDOS:
+        return None
+    return entrada[1], idade
+
+
+def _cache_guardar(chave, valor):
+    if _cache_ativo():
+        _cache_sessao()[chave] = (time.time(), valor)
+    return valor
+
+
+def idade_cache_dados():
+    """Idade (s) da leitura em cache mais antiga, ou None."""
+    if not _cache_ativo():
+        return None
+    entradas = _cache_sessao()
+    if not entradas:
+        return None
+    return max(0.0, time.time()
+               - min(e[0] for e in entradas.values()))
+
+
+def _fingerprint_lancamentos(lancamentos):
+    """Assinatura barata da lista para memoizar computações.
+
+    A mesma lista em cache (mesmo objeto, mesmo tamanho, mesma
+    versão dos dados) reaproveita a assinatura sem varrer
+    milhares de lançamentos a cada computação do clique.
+    """
+    lancamentos = lancamentos or []
+    if _cache_ativo():
+        guardadas = st.session_state.setdefault(
+            "_fingerprints", {})
+        chave_obj = (id(lancamentos), len(lancamentos),
+                     versao_dados())
+        if chave_obj in guardadas:
+            return guardadas[chave_obj]
+    else:
+        guardadas = None
+        chave_obj = None
+    total_id = 0
+    total_valor = 0.0
+    for lanc in lancamentos:
+        try:
+            total_id += int(lanc.get("id") or 0)
+        except (TypeError, ValueError):
+            pass
+        total_valor += float(lanc.get("valor") or 0)
+    assinatura = (len(lancamentos), total_id,
+                  round(total_valor, 2), versao_dados())
+    if guardadas is not None:
+        if len(guardadas) > 32:
+            guardadas.clear()
+        guardadas[chave_obj] = assinatura
+    return assinatura
+
+
+def _memo(chave, produtor, copiar=True):
+    """Memoiza computação pesada por assinatura dos dados.
+
+    Fora do runtime (testes unitários) computa direto. O
+    resultado é devolvido como cópia profunda para quem chama
+    não mutar o memoizado.
+    """
+    if not _cache_ativo():
+        return produtor()
+    memo = st.session_state.setdefault("_memo_computacoes", {})
+    if chave not in memo:
+        if len(memo) > 64:
+            memo.clear()
+        memo[chave] = produtor()
+    return (_copia_profunda(memo[chave]) if copiar
+            else memo[chave])
+
+
+def _copia_profunda(valor):
+    if isinstance(valor, dict):
+        return {k: _copia_profunda(v) for k, v in valor.items()}
+    if isinstance(valor, list):
+        return [_copia_profunda(v) for v in valor]
+    if isinstance(valor, tuple):
+        return tuple(_copia_profunda(v) for v in valor)
+    return valor
+
+
+
+def _validar_caminho_api(caminho, tabelas=None):
+    """Defesa em profundidade contra SSRF/path traversal.
+
+    Só aceita caminho relativo simples, sem //, sem .., sem barra
+    invertida, sem esquema/host e, no Supabase, só tabelas do app.
+    """
+    caminho = str(caminho or "")
+    if (not caminho or caminho.startswith(("/", "\\"))
+            or "://" in caminho or ".." in caminho or "\\" in caminho
+            or not _RE_CAMINHO_API.fullmatch(caminho)):
+        raise ValueError("caminho inválido")
+    if tabelas is not None:
+        tabela = caminho.split("?")[0].split("/")[0]
+        if tabela not in tabelas:
+            raise ValueError("tabela não permitida")
+    return caminho
+
+
+def _supabase_request(metodo, caminho, corpo=None, prefer=None,
+                      com_total=False):
+    """Chamada REST ao Supabase. Com com_total=True, pede
+    count=exact e devolve (dados, total) com o total do
+    Content-Range, para a paginação saber se algo ficou de fora."""
+    caminho = _validar_caminho_api(caminho, _TABELAS_SUPABASE)
+    url = SUPABASE_URL.rstrip("/") + "/rest/v1/" + caminho
+    dados = json.dumps(corpo).encode("utf-8") if corpo is not None else None
+    req = urllib.request.Request(url, data=dados, method=metodo)
+    req.add_header("apikey", SUPABASE_KEY)
+    # Chaves novas sb_publishable_/sb_secret_ não são JWT: vão só no
+    # apikey. Mandá-las também como Bearer faz a plataforma rejeitar
+    # com "Invalid JWT" (docs oficiais de migração de chaves).
+    if SUPABASE_JWT:
+        req.add_header("Authorization", f"Bearer {SUPABASE_JWT}")
+    elif not str(SUPABASE_KEY).startswith(("sb_publishable_",
+                                            "sb_secret_")):
+        req.add_header("Authorization", f"Bearer {SUPABASE_KEY}")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("User-Agent", "minhas-despesas/1.0")
+    preferencia = prefer or "return=representation"
+    if com_total and "count=" not in preferencia:
+        preferencia += ",count=exact"
+    req.add_header("Prefer", preferencia)
+    if metodo.upper() != "GET":
+        invalidar_cache_dados()
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        texto = _ler_limitado(resp)
+        dados = json.loads(texto) if texto else []
+        if not com_total:
+            return dados
+        total = None
+        faixa = resp.headers.get("Content-Range") or ""
+        if "/" in faixa:
+            bruto = faixa.rsplit("/", 1)[1].strip()
+            if bruto.isdigit():
+                total = int(bruto)
+        return dados, total
+
+
+def _avisar_truncamento(rotulo, lidos, total):
+    if total is not None and total > lidos:
+        _avisar_dados(
+            f"Leitura de {rotulo} truncada pelo teto de segurança: "
+            f"mostrando {lidos} de {total} registros; "
+            f"{total - lidos} ficaram de fora e não entram nos "
+            "totais desta tela.")
+    elif total is None:
+        _avisar_dados(
+            f"Leitura de {rotulo} atingiu o teto de segurança de "
+            f"{lidos} registros e pode haver mais no banco "
+            "permanente; os totais desta tela podem estar "
+            "incompletos.")
+
+
+def _supabase_listar_paginado(caminho_base, teto, rotulo):
+    """Lista completa paginando limit/offset até esgotar.
+
+    caminho_base precisa de order estável e NÃO pode trazer
+    limit/offset. Cada página pede no máximo PAGINA_SUPABASE
+    linhas (o corte padrão do PostgREST) e count=exact, então o
+    total real é conhecido: se o teto de segurança parar a
+    leitura antes do fim, AVISOS_DADOS declara quantos registros
+    ficaram de fora. Erros sobem para quem chama degradar.
+    """
+    teto = max(1, int(teto))
+    separador = "&" if "?" in caminho_base else "?"
+    aceita_total = "com_total" in inspect.signature(
+        _supabase_request).parameters
+    linhas = []
+    total = None
+    while len(linhas) < teto:
+        tamanho = min(PAGINA_SUPABASE, teto - len(linhas))
+        caminho = (f"{caminho_base}{separador}limit={tamanho}"
+                   f"&offset={len(linhas)}")
+        if aceita_total:
+            pagina, total_pagina = _supabase_request(
+                "GET", caminho, com_total=True)
+            if total_pagina is not None:
+                total = total_pagina
+        else:
+            pagina = _supabase_request("GET", caminho)
+        if not isinstance(pagina, list):
+            pagina = []
+        linhas.extend(pagina)
+        if len(pagina) < tamanho:
+            break
+        if total is not None and len(linhas) >= total:
+            break
+    if total is not None:
+        if total > len(linhas):
+            _avisar_truncamento(rotulo, len(linhas), total)
+    elif len(linhas) >= teto:
+        # Sem total do servidor: sonda 1 registro além do teto
+        # para não declarar truncamento quando era exatamente o fim.
+        caminho = (f"{caminho_base}{separador}limit=1"
+                   f"&offset={len(linhas)}")
+        sonda = _supabase_request("GET", caminho)
+        if isinstance(sonda, list) and sonda:
+            _avisar_truncamento(rotulo, len(linhas), None)
+    return linhas
+
+
+# ---- Configuração pessoal (fora do código) ----
+# Prioridade: configuração salva (Supabase "configuracao" ou meta
+# local) > secret CONFIG_PESSOAL_JSON (migração) > padrão genérico
+# zerado. Assim os valores reais nunca precisam voltar ao Git.
+
+_CONFIG_CACHE = {"config": None, "origem": None}
+
+
+def validar_config(bruta):
+    """Valida/normaliza a configuração pessoal. ValueError se inválida."""
+    if not isinstance(bruta, dict):
+        raise ValueError("configuração inválida")
+    config = json.loads(json.dumps(CONFIG_PADRAO))
+
+    def _numero(chave):
+        valor = bruta.get(chave, 0)
+        if isinstance(valor, bool):
+            raise ValueError(chave)
+        return _valor_opcional(valor)
+
+    for chave in ("liquido_padrao", "vr_mensal", "adiantamento",
+                  "tesouro_mensal"):
+        config[chave] = _numero(chave)
+    for chave, padrao, minimo, maximo in (
+            ("dia_adiantamento", 15, 1, 28),
+            ("dia_corte_bolso", 20, 1, 31),
+            ("dia_limite_desconto_adiantamento", 16, 1, 31)):
+        bruto_dia = bruta.get(chave, padrao)
+        if isinstance(bruto_dia, bool):
+            raise ValueError(chave)
+        try:
+            dia = int(bruto_dia)
+        except (TypeError, ValueError):
+            raise ValueError(chave)
+        if not (minimo <= dia <= maximo):
+            raise ValueError(chave)
+        config[chave] = dia
+    excecoes = bruta.get("excecoes_desconto") or []
+    if not isinstance(excecoes, list) or len(excecoes) > 20:
+        raise ValueError("excecoes_desconto")
+    for excecao in excecoes:
+        if not isinstance(excecao, dict):
+            raise ValueError("excecoes_desconto")
+        datas = {}
+        for campo in ("inicio", "fim", "inicio_desconto"):
+            try:
+                datas[campo] = date.fromisoformat(
+                    str(excecao.get(campo) or "")[:10])
+            except ValueError:
+                raise ValueError("excecoes_desconto")
+            if not (2020 <= datas[campo].year <= 2100):
+                raise ValueError("excecoes_desconto")
+        if datas["inicio"] > datas["fim"]:
+            raise ValueError("excecoes_desconto")
+        config["excecoes_desconto"].append({
+            "inicio": datas["inicio"].isoformat(),
+            "fim": datas["fim"].isoformat(),
+            "inicio_desconto": datas["inicio_desconto"].isoformat(),
+            "descricao": _texto_seguro(
+                excecao.get("descricao"), 80)})
+    especial = bruta.get("liquido_especial") or {}
+    if not isinstance(especial, dict) or len(especial) > 60:
+        raise ValueError("liquido_especial")
+    for mes, valor in especial.items():
+        if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", str(mes)):
+            raise ValueError("liquido_especial")
+        config["liquido_especial"][str(mes)] = _valor_opcional(valor)
+    inicio = bruta.get("tesouro_inicio")
+    if inicio:
+        if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", str(inicio)):
+            raise ValueError("tesouro_inicio")
+        config["tesouro_inicio"] = str(inicio)
+    categorias = bruta.get("categorias") or {}
+    if not isinstance(categorias, dict) or len(categorias) > 40:
+        raise ValueError("categorias")
+    for nome, limite in categorias.items():
+        nome = _texto_seguro(nome, 60)
+        if nome:
+            config["categorias"][nome] = _valor_opcional(limite)
+    recorrentes = bruta.get("recorrentes") or []
+    if not isinstance(recorrentes, list) or len(recorrentes) > 50:
+        raise ValueError("recorrentes")
+    for rec in recorrentes:
+        if not isinstance(rec, dict):
+            raise ValueError("recorrentes")
+        nome = _texto_seguro(rec.get("nome"), 80)
+        dia = int(rec.get("dia") or 0)
+        tipo = rec.get("tipo") or "despesa"
+        if not nome or not (1 <= dia <= 31) or tipo not in TIPOS:
+            raise ValueError("recorrentes")
+        config["recorrentes"].append({
+            "nome": nome,
+            "categoria": _texto_seguro(rec.get("categoria"), 60) or "Outros",
+            "valor": _valor_opcional(rec.get("valor")),
+            "dia": dia, "tipo": tipo,
+            "pagamento": _texto_seguro(rec.get("pagamento"), 40) or "Pix"})
+    pontuais = bruta.get("pontuais") or []
+    if not isinstance(pontuais, list) or len(pontuais) > 200:
+        raise ValueError("pontuais")
+    for pontual in pontuais:
+        if not isinstance(pontual, dict):
+            raise ValueError("pontuais")
+        (data_iso, _t, categoria, descricao, valor,
+         pagamento) = validar_lancamento(
+            pontual.get("data"), "despesa", pontual.get("categoria"),
+            pontual.get("descricao"), pontual.get("valor"),
+            pontual.get("pagamento") or "Pix")
+        config["pontuais"].append({
+            "data": data_iso, "categoria": categoria,
+            "descricao": descricao, "valor": valor,
+            "pagamento": pagamento})
+    dividas = bruta.get("dividas_iniciais") or []
+    if not isinstance(dividas, list) or len(dividas) > 50:
+        raise ValueError("dividas_iniciais")
+    for divida in dividas:
+        if not isinstance(divida, dict):
+            raise ValueError("dividas_iniciais")
+        config["dividas_iniciais"].append(validar_divida(
+            divida.get("credor"), divida.get("valor_original"),
+            divida.get("valor_atual"), divida.get("data_negativacao"),
+            divida.get("status") or "negativada",
+            divida.get("parcelas_total"), divida.get("parcelas_pagas"),
+            divida.get("valor_parcela"), divida.get("vencimento"),
+            divida.get("observacao")))
+    return config
+
+
+def _config_do_secret():
+    bruto = _secret("CONFIG_PESSOAL_JSON")
+    if not bruto:
+        return None
+    try:
+        return validar_config(json.loads(str(bruto)))
+    except (ValueError, TypeError):
+        return None
+
+
+def carregar_config(forcar=False):
+    if _CONFIG_CACHE["config"] is not None and not forcar:
+        return _CONFIG_CACHE["config"]
+    config, origem = None, "padrao"
+    if USA_SUPABASE:
+        try:
+            linhas = _supabase_request(
+                "GET", "configuracao?select=valor&chave=eq.config_pessoal"
+                       "&limit=1")
+            if linhas:
+                config = validar_config(json.loads(linhas[0]["valor"]))
+                origem = "supabase"
+        except Exception:
+            config = None  # tabela ainda não criada: cai para local
+    if config is None:
+        try:
+            conn = conectar()
+            linha = conn.execute(
+                "SELECT valor FROM meta WHERE chave = 'config_pessoal'"
+            ).fetchone()
+            conn.close()
+            if linha:
+                config = validar_config(json.loads(linha[0]))
+                origem = "local"
+        except (sqlite3.Error, ValueError, TypeError):
+            config = None
+    if config is None:
+        config = _config_do_secret()
+        origem = "secret" if config else "padrao"
+    if config is None:
+        config = json.loads(json.dumps(CONFIG_PADRAO))
+    _CONFIG_CACHE.update(config=config, origem=origem)
+    return config
+
+
+def origem_config():
+    carregar_config()
+    return _CONFIG_CACHE["origem"]
+
+
+def salvar_config(config):
+    """Salva a configuração pessoal. Retorna onde gravou."""
+    config = validar_config(config)
+    texto = json.dumps(config, ensure_ascii=False)
+    onde = "local"
+    if USA_SUPABASE:
+        try:
+            _supabase_request(
+                "POST", "configuracao",
+                {"chave": "config_pessoal", "valor": texto},
+                prefer="resolution=merge-duplicates,return=minimal")
+            onde = "supabase"
+        except Exception:
+            onde = "local"  # tabela ausente: local + aviso na tela
+    conn = conectar()
+    conn.execute(
+        "INSERT INTO meta (chave, valor) VALUES ('config_pessoal', ?)"
+        " ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
+        (texto,))
+    # Mantém as tabelas locais de categorias/recorrentes em sincronia.
+    conn.execute("DELETE FROM categorias")
+    conn.executemany("INSERT INTO categorias (nome, limite) VALUES (?, ?)",
+                     list(config["categorias"].items()))
+    conn.execute("DELETE FROM recorrentes")
+    conn.executemany(
+        "INSERT INTO recorrentes (nome, categoria, valor, dia, tipo,"
+        " pagamento) VALUES (?, ?, ?, ?, ?, ?)",
+        [(r["nome"], r["categoria"], r["valor"], r["dia"], r["tipo"],
+          r["pagamento"]) for r in config["recorrentes"]])
+    conn.commit()
+    conn.close()
+    _CONFIG_CACHE.update(config=config, origem=onde)
+    registrar_auditoria("config_salva", onde)
+    return onde
+
+
+# ---- Log mínimo de auditoria ----
+# Só data, ação e contagem/origem. Nunca valores, descrições, nomes
+# nem credenciais. Local: no Streamlit Cloud some em reinicialização
+# (limite declarado); a tabela "auditoria" do Supabase, se criada,
+# recebe uma cópia best-effort.
+
+def registrar_auditoria(acao, detalhe=""):
+    quando = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    acao = _texto_seguro(acao, 60)
+    detalhe = _texto_seguro(detalhe, 120)
+    try:
+        conn = conectar()
+        conn.execute(
+            "INSERT INTO auditoria (quando, acao, detalhe)"
+            " VALUES (?, ?, ?)", (quando, acao, detalhe))
+        conn.commit()
+        conn.close()
+    except sqlite3.Error:
+        pass
+    if USA_SUPABASE:
+        try:
+            _supabase_request("POST", "auditoria",
+                              {"quando": quando, "acao": acao,
+                               "detalhe": detalhe},
+                              prefer="return=minimal")
+        except Exception:
+            pass  # tabela opcional; log local já gravou
+
+
+def listar_auditoria(limite=50):
+    try:
+        conn = conectar()
+        linhas = conn.execute(
+            "SELECT quando, acao, detalhe FROM auditoria"
+            " ORDER BY id DESC LIMIT ?", (int(limite),)).fetchall()
+        conn.close()
+        return [dict(l) for l in linhas]
+    except sqlite3.Error:
+        return []
+
+
+# ---- CRUD de lançamentos (SQLite ou Supabase) ----
+
+_COLUNAS_LANCAMENTO = (
+    "id,data,tipo,categoria,descricao,valor,pagamento,recorrente,pago,"
+    "origem_id,banco,conta,transferencia_interna,transferencia_grupo,"
+    "categoria_manual,excluido_em")
+
+
+def _lancamentos_locais(limite):
+    conn = conectar()
+    total = conn.execute(
+        "SELECT COUNT(*) FROM lancamentos").fetchone()[0]
+    linhas = conn.execute(
+        "SELECT * FROM lancamentos ORDER BY data DESC, id DESC"
+        " LIMIT ?", (limite,)).fetchall()
+    conn.close()
+    if total > len(linhas):
+        _avisar_truncamento("lançamentos", len(linhas), total)
+    return [dict(l) for l in linhas]
+
+
+def listar_lancamentos(incluir_excluidos=False, limite=LISTAGEM_MAXIMA):
+    """Nunca derruba a tela: coluna nova ausente cai para select=*;
+    tabela inacessível/erro de rede degrada para o banco local com
+    aviso registrado em AVISOS_DADOS (a tela mostra e continua)."""
+    limite = max(1, min(int(limite), LISTAGEM_MAXIMA))
+    if USA_SUPABASE:
+        try:
+            linhas = _supabase_listar_paginado(
+                f"lancamentos?select={_COLUNAS_LANCAMENTO}"
+                "&order=data.desc,id.desc", limite, "lançamentos")
+            resultado = [dict(l) for l in linhas]
+        except urllib.error.HTTPError as erro:
+            if erro.code in (400, 404):
+                # Coluna opcional (excluido_em etc.) ainda não criada.
+                try:
+                    linhas = _supabase_listar_paginado(
+                        "lancamentos?select=*"
+                        "&order=data.desc,id.desc", limite,
+                        "lançamentos")
+                    resultado = [dict(l) for l in linhas]
+                    _avisar_dados(
+                        "O banco permanente ainda não tem todas as "
+                        "colunas novas; alguns recursos (lixeira) ficam "
+                        "limitados até rodar o SQL de atualização na "
+                        "seção Dados.")
+                except Exception:
+                    _avisar_dados(
+                        "Não foi possível ler os lançamentos do banco "
+                        "permanente agora; mostrando os dados locais "
+                        "desta sessão. Veja o diagnóstico na seção Dados.")
+                    resultado = _lancamentos_locais(limite)
+            else:
+                _avisar_dados(
+                    "O banco permanente recusou a leitura dos "
+                    f"lançamentos (HTTP {erro.code}); mostrando os "
+                    "dados locais desta sessão. Veja o diagnóstico "
+                    "na seção Dados.")
+                resultado = _lancamentos_locais(limite)
+        except Exception:
+            _avisar_dados(
+                "Sem acesso ao banco permanente agora; mostrando os "
+                "dados locais desta sessão. Veja o diagnóstico na "
+                "seção Dados.")
+            resultado = _lancamentos_locais(limite)
+    else:
+        resultado = _lancamentos_locais(limite)
+    if not incluir_excluidos:
+        resultado = [l for l in resultado if not l.get("excluido_em")]
+    return aplicar_nomes_bancos_lancamentos(resultado)
+
+
+def diagnostico_banco():
+    """Quais tabelas respondem, sem valores nem credenciais.
+
+    Retorna lista de dicts {tabela, estado, detalhe}. Estado:
+    ok / ausente / erro / local (sem Supabase configurado).
+    """
+    tabelas = [("lancamentos", "id"), ("dividas", "id"),
+               ("configuracao", "chave"), ("auditoria", "id"),
+               ("metas", "id"), ("reservas", "id")]
+    if not USA_SUPABASE:
+        return [{"tabela": t, "estado": "local",
+                 "detalhe": "Supabase não configurado; dados locais"}
+                for t, _ in tabelas]
+    resultado = []
+    for tabela, coluna in tabelas:
+        try:
+            _supabase_request(
+                "GET", f"{tabela}?select={coluna}&limit=1")
+            resultado.append({"tabela": tabela, "estado": "ok",
+                              "detalhe": "respondeu à leitura"})
+        except urllib.error.HTTPError as erro:
+            if erro.code in (400, 404):
+                resultado.append({
+                    "tabela": tabela, "estado": "ausente",
+                    "detalhe": "tabela ou coluna ainda não criada; "
+                               "rode o SQL de atualização abaixo"})
+            else:
+                resultado.append({
+                    "tabela": tabela, "estado": "erro",
+                    "detalhe": f"HTTP {erro.code} na leitura"})
+        except Exception:
+            resultado.append({"tabela": tabela, "estado": "erro",
+                              "detalhe": "sem resposta da rede"})
+    return resultado
+
+
+# Colunas opcionais novas: tabela Supabase antiga pode não tê-las ainda.
+_COLUNAS_OPCIONAIS = ("origem_id", "banco", "conta",
+                      "transferencia_interna", "transferencia_grupo",
+                      "categoria_manual")
+
+
+def inserir_lancamento(data_iso, tipo, categoria, descricao, valor,
+                       pagamento="Pix", recorrente=0, pago=1, origem_id=None,
+                       banco=None, conta=None, transferencia_interna=0,
+                       transferencia_grupo=None):
+    (data_iso, tipo, categoria, descricao, valor,
+     pagamento) = validar_lancamento(data_iso, tipo, categoria, descricao,
+                                     valor, pagamento)
+    registro = {
+        "data": data_iso, "tipo": tipo, "categoria": categoria,
+        "descricao": descricao, "valor": valor,
+        "pagamento": pagamento, "recorrente": 1 if recorrente else 0,
+        "pago": 1 if pago else 0,
+    }
+    if origem_id:
+        registro["origem_id"] = _texto_seguro(origem_id, 200)
+    if banco:
+        registro["banco"] = _texto_seguro(banco, 60)
+    if conta:
+        # Conta já vem mascarada da sincronização (máx. últimos 4
+        # dígitos); aqui só limita tamanho e remove controle.
+        registro["conta"] = _texto_seguro(conta, 80)
+    if transferencia_interna:
+        registro["transferencia_interna"] = 1
+    if transferencia_grupo:
+        registro["transferencia_grupo"] = _texto_seguro(
+            transferencia_grupo, 80)
+    if USA_SUPABASE:
+        try:
+            _supabase_request("POST", "lancamentos", registro)
+            return True
+        except urllib.error.HTTPError as erro:
+            if erro.code == 409:
+                return False  # origem_id duplicado: já existia
+            # Fallback SÓ para tabela antiga sem alguma coluna opcional
+            # (HTTP 400 citando a coluna): remove só as colunas citadas.
+            # Outros erros sobem: nada de mascarar falha de
+            # autenticação/permissão regravando.
+            corpo_erro = ""
+            try:
+                corpo_erro = erro.read(4096).decode("utf-8", "ignore")
+            except Exception:
+                pass
+            citadas = [c for c in _COLUNAS_OPCIONAIS
+                       if c in corpo_erro and c in registro]
+            if erro.code != 400 or not citadas:
+                raise
+            for coluna in citadas:
+                registro.pop(coluna)
+            _supabase_request("POST", "lancamentos", registro)
+            return True
+    for coluna in _COLUNAS_OPCIONAIS:
+        registro.setdefault(coluna, None)
+    conn = conectar()
+    try:
+        conn.execute(
+            "INSERT INTO lancamentos (data, tipo, categoria, descricao,"
+            " valor, pagamento, recorrente, pago, origem_id, banco, conta,"
+            " transferencia_interna, transferencia_grupo) VALUES"
+            " (:data, :tipo, :categoria, :descricao, :valor, :pagamento,"
+            "  :recorrente, :pago, :origem_id, :banco, :conta,"
+            "  :transferencia_interna, :transferencia_grupo)", registro)
+        conn.commit()
+        return True
+    except sqlite3.IntegrityError:
+        return False  # origem_id duplicado: já existia
+    finally:
+        conn.close()
+
+
+def excluir_lancamento(lanc_id):
+    """Soft-delete (lixeira): marca excluido_em, dá para restaurar.
+
+    Se a tabela do Supabase ainda não tem a coluna, cai para exclusão
+    definitiva e registra isso na auditoria (limite declarado).
+    """
+    quando = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if USA_SUPABASE:
+        try:
+            _supabase_request("PATCH", f"lancamentos?id=eq.{int(lanc_id)}",
+                              {"excluido_em": quando})
+            registrar_auditoria("lancamento_excluido", "lixeira")
+            return
+        except urllib.error.HTTPError as erro:
+            if erro.code != 400:
+                raise
+            _supabase_request("DELETE", f"lancamentos?id=eq.{int(lanc_id)}")
+            registrar_auditoria("lancamento_excluido", "definitivo-sem-coluna")
+            return
+    conn = conectar()
+    conn.execute("UPDATE lancamentos SET excluido_em = ? WHERE id = ?",
+                 (quando, int(lanc_id)))
+    conn.commit()
+    conn.close()
+    registrar_auditoria("lancamento_excluido", "lixeira")
+
+
+def restaurar_lancamento(lanc_id):
+    if USA_SUPABASE:
+        _supabase_request("PATCH", f"lancamentos?id=eq.{int(lanc_id)}",
+                          {"excluido_em": None})
+    else:
+        conn = conectar()
+        conn.execute(
+            "UPDATE lancamentos SET excluido_em = NULL WHERE id = ?",
+            (int(lanc_id),))
+        conn.commit()
+        conn.close()
+    registrar_auditoria("lancamento_restaurado", "")
+
+
+def purgar_lancamento(lanc_id):
+    """Exclusão definitiva da lixeira (exige reautenticação na tela)."""
+    if USA_SUPABASE:
+        _supabase_request("DELETE", f"lancamentos?id=eq.{int(lanc_id)}")
+    else:
+        conn = conectar()
+        conn.execute("DELETE FROM lancamentos WHERE id = ?",
+                     (int(lanc_id),))
+        conn.commit()
+        conn.close()
+    registrar_auditoria("lancamento_purgado", "")
+
+
+def apagar_importados(banco=None, ate=None):
+    """Apaga definitivamente lançamentos importados do banco (Pluggy),
+    opcionalmente só de um banco e/ou até uma data (retenção).
+
+    Retorna quantos foram apagados. A tela exige confirmação e
+    reautenticação antes de chamar.
+    """
+    alvos = []
+    for lanc in listar_lancamentos(incluir_excluidos=True):
+        if not str(lanc.get("origem_id") or "").startswith("pluggy:"):
+            continue
+        if banco and lanc.get("banco") != banco:
+            continue
+        if ate and str(lanc["data"])[:10] > str(ate)[:10]:
+            continue
+        alvos.append(lanc["id"])
+    for lanc_id in alvos:
+        if USA_SUPABASE:
+            _supabase_request("DELETE", f"lancamentos?id=eq.{int(lanc_id)}")
+        else:
+            conn = conectar()
+            conn.execute("DELETE FROM lancamentos WHERE id = ?",
+                         (int(lanc_id),))
+            conn.commit()
+            conn.close()
+    registrar_auditoria("importados_apagados", f"quantidade={len(alvos)}")
+    return len(alvos)
+
+
+def atualizar_categoria(lanc_id, categoria, manual=True):
+    """Correção de classificação. Manual=True marca categoria_manual:
+    a reclassificação automática nunca sobrescreve ajuste do dono."""
+    categoria = _texto_seguro(categoria, 60)
+    if not categoria:
+        raise ValueError("categoria vazia")
+    if USA_SUPABASE:
+        corpo = {"categoria": categoria}
+        if manual:
+            corpo["categoria_manual"] = 1
+        try:
+            _supabase_request("PATCH",
+                              f"lancamentos?id=eq.{int(lanc_id)}", corpo)
+        except urllib.error.HTTPError as erro:
+            # Tabela antiga sem categoria_manual: grava só a categoria.
+            if erro.code != 400 or not manual:
+                raise
+            _supabase_request("PATCH",
+                              f"lancamentos?id=eq.{int(lanc_id)}",
+                              {"categoria": categoria})
+        return
+    conn = conectar()
+    if manual:
+        conn.execute(
+            "UPDATE lancamentos SET categoria = ?,"
+            " categoria_manual = 1 WHERE id = ?",
+            (categoria, int(lanc_id)))
+    else:
+        conn.execute("UPDATE lancamentos SET categoria = ? WHERE id = ?",
+                     (categoria, int(lanc_id)))
+    conn.commit()
+    conn.close()
+
+
+def atualizar_pago(lanc_id, pago):
+    if USA_SUPABASE:
+        _supabase_request("PATCH", f"lancamentos?id=eq.{int(lanc_id)}",
+                          {"pago": int(pago)})
+        return
+    conn = conectar()
+    conn.execute("UPDATE lancamentos SET pago = ? WHERE id = ?",
+                 (int(pago), int(lanc_id)))
+    conn.commit()
+    conn.close()
+
+
+def marcar_transferencia_interna(ids, grupo):
+    """Marca o par (saída+entrada) como transferência entre contas
+    próprias. Grupo liga os dois lados para desfazer juntos."""
+    grupo = _texto_seguro(grupo, 80)
+    for lanc_id in ids:
+        if USA_SUPABASE:
+            try:
+                _supabase_request(
+                    "PATCH", f"lancamentos?id=eq.{int(lanc_id)}",
+                    {"transferencia_interna": 1,
+                     "transferencia_grupo": grupo})
+                continue
+            except urllib.error.HTTPError as erro:
+                if erro.code != 400:
+                    raise
+                return 0  # tabela antiga sem as colunas: não marca
+        conn = conectar()
+        conn.execute(
+            "UPDATE lancamentos SET transferencia_interna = 1,"
+            " transferencia_grupo = ? WHERE id = ?",
+            (grupo, int(lanc_id)))
+        conn.commit()
+        conn.close()
+    return len(ids)
+
+
+def desfazer_transferencia_interna(grupo=None, lanc_id=None):
+    """Desfaz a marcação do par inteiro (pelo grupo) ou de um lado."""
+    if USA_SUPABASE:
+        if grupo:
+            filtro = ("transferencia_grupo=eq."
+                      + urllib.parse.quote(_texto_seguro(grupo, 80),
+                                           safe=""))
+        else:
+            filtro = f"id=eq.{int(lanc_id)}"
+        _supabase_request("PATCH", f"lancamentos?{filtro}",
+                          {"transferencia_interna": 0,
+                           "transferencia_grupo": None})
+        return
+    conn = conectar()
+    if grupo:
+        conn.execute(
+            "UPDATE lancamentos SET transferencia_interna = 0,"
+            " transferencia_grupo = NULL WHERE transferencia_grupo = ?",
+            (_texto_seguro(grupo, 80),))
+    else:
+        conn.execute(
+            "UPDATE lancamentos SET transferencia_interna = 0,"
+            " transferencia_grupo = NULL WHERE id = ?", (int(lanc_id),))
+    conn.commit()
+    conn.close()
+
+
+def semear_pontuais_se_vazio():
+    try:
+        conn = conectar()
+        ja_semeou = conn.execute(
+            "SELECT valor FROM meta WHERE chave = 'pontuais_semeados'"
+        ).fetchone()
+        conn.close()
+        if ja_semeou or listar_lancamentos(incluir_excluidos=True):
+            return
+        for pontual in carregar_config()["pontuais"]:
+            inserir_lancamento(pontual["data"], "despesa",
+                               pontual["categoria"],
+                               pontual["descricao"], pontual["valor"],
+                               pontual["pagamento"],
+                               recorrente=0, pago=0)
+        conn = conectar()
+        conn.execute(
+            "INSERT INTO meta (chave, valor)"
+            " VALUES ('pontuais_semeados', '1')"
+            " ON CONFLICT(chave) DO NOTHING")
+        conn.commit()
+        conn.close()
+    except Exception:
+        _avisar_dados("Não foi possível semear os lançamentos "
+                      "pontuais agora; o restante do app continua "
+                      "disponível.")
+
+
+# ---- Recorrentes e categorias (locais) ----
+
+def listar_recorrentes():
+    recorrentes = sorted(carregar_config()["recorrentes"],
+                         key=lambda r: (r["dia"], r["nome"]))
+    return [dict(r, id=indice + 1)
+            for indice, r in enumerate(recorrentes)]
+
+
+def listar_categorias():
+    return [{"nome": nome, "limite": limite}
+            for nome, limite in sorted(
+                carregar_config()["categorias"].items())]
+
+
+def salvar_limite_categoria(nome, limite):
+    nome = _texto_seguro(nome, 60)
+    limite = _valor_opcional(limite)
+    if not nome:
+        raise ValueError("categoria vazia")
+    config = carregar_config()
+    config["categorias"][nome] = limite
+    salvar_config(config)
+
+
+def gerar_lancamentos_do_mes(ano, mes):
+    """Cria salário, recorrentes e Tesouro do mês, sem duplicar.
+
+    Retorna quantos lançamentos foram criados.
+    """
+    existentes = listar_lancamentos(incluir_excluidos=True)
+    prefixo = f"{ano:04d}-{mes:02d}"
+    origens = {l.get("origem_id") for l in existentes}
+    criados = 0
+
+    def criar(data_iso, tipo, categoria, descricao, valor, pagamento):
+        nonlocal criados
+        # Valor zero/negativo na configuração não derruba a tela
+        # nem cria lançamento inválido: só pula.
+        if not valor or float(valor) <= 0:
+            return
+        # Origem determinística: excluir o gerado e gerar de novo
+        # NÃO ressuscita; homônimo manual não bloqueia a
+        # recorrente; duas recorrentes de mesmo nome no mês
+        # geram uma só (origem igual), sem duplicar.
+        origem = "gerado:" + hashlib.sha256(
+            f"{prefixo}|{tipo}|{descricao}".encode("utf-8")
+        ).hexdigest()[:32]
+        if origem in origens:
+            return
+        try:
+            criou = inserir_lancamento(
+                data_iso, tipo, categoria, descricao, valor,
+                pagamento, recorrente=1, pago=0, origem_id=origem)
+        except ValueError:
+            return
+        origens.add(origem)
+        if criou:
+            criados += 1
+
+    if liquido_do_mes(ano, mes) > 0:
+        criar(f"{prefixo}-05", "receita", "Salário e renda",
+              "Salário líquido", liquido_do_mes(ano, mes), "Débito")
+    ultimo_dia = calendar.monthrange(ano, mes)[1]
+    for indice_rec, rec in enumerate(listar_recorrentes()):
+        dia = min(max(int(rec["dia"]), 1), ultimo_dia)
+        criar(f"{prefixo}-{dia:02d}", rec["tipo"], rec["categoria"],
+              rec["nome"], rec["valor"], rec["pagamento"])
+    config = carregar_config()
+    inicio = config["tesouro_inicio"]
+    if (config["tesouro_mensal"] > 0 and inicio
+            and f"{ano:04d}-{mes:02d}" >= inicio):
+        criar(f"{prefixo}-06", "investimento", "Investimentos",
+              "Tesouro Direto", config["tesouro_mensal"], "Pix")
+    return criados
+
+
+
+# --------------------------------------------------------------------------
+# Integração Pluggy (Open Finance) — leitura multi-banco
+# --------------------------------------------------------------------------
+# Credenciais só via st.secrets: PLUGGY_CLIENT_ID, PLUGGY_CLIENT_SECRET e
+# os itens (um por banco conectado): PLUGGY_ITEM_IDS com a lista de
+# itemIds separada por vírgula, ou o PLUGGY_ITEM_ID único (compatível).
+# Autenticação: POST /auth -> apiKey (2h), enviada no header X-API-KEY.
+# Instituição: GET /items/{id} (connector.name). Contas:
+# GET /accounts?itemId=. Transações: GET /v2/transactions (paginação
+# por cursor; o endpoint v1 foi descontinuado). Somente leitura: nada
+# é movimentado nos bancos.
+
+PLUGGY_BASE = "https://api.pluggy.ai"
+PLUGGY_TIMEOUT = 20
+PLUGGY_MAX_PAGINAS = 10          # por conta, por sincronização
+PLUGGY_MAX_TRANSACOES = 2000     # por banco, por sincronização
+PLUGGY_MAX_TRANSACOES_TOTAL = 6000   # todos os bancos juntos
+PLUGGY_MAX_CONTAS = 10           # por banco
+PLUGGY_MAX_ITENS = 10            # bancos conectados
+PLUGGY_DIAS = 60
+PLUGGY_ANOS_MAXIMOS = 5  # data livre mais antiga aceita na tela
+
+
+def periodo_importacao(opcao, hoje=None, data_livre=None):
+    """Data inicial da importação a partir do atalho escolhido.
+
+    Opções da seção Banco: últimos 60 dias (padrão), 6 meses, 1 ano,
+    desde 01/01 do ano atual ou data livre. Data livre futura vira
+    hoje; mais antiga que PLUGGY_ANOS_MAXIMOS é limitada a esse
+    teto (a tela declara o limite).
+    """
+    hoje = hoje or date.today()
+    if opcao == "6 meses":
+        return hoje - timedelta(days=183)
+    if opcao == "1 ano":
+        return hoje - timedelta(days=365)
+    if opcao == "Desde 01/01":
+        return date(hoje.year, 1, 1)
+    if opcao == "Data livre" and data_livre is not None:
+        escolhida = data_livre
+        if isinstance(escolhida, datetime):
+            escolhida = escolhida.date()
+        piso = hoje - timedelta(days=365 * PLUGGY_ANOS_MAXIMOS)
+        return min(max(escolhida, piso), hoje)
+    return hoje - timedelta(days=PLUGGY_DIAS)
+
+
+def _tetos_importacao(desde, hoje):
+    """(páginas/conta, transações/banco, total) pelo período.
+
+    Período longo precisa de mais páginas para a paginação ser
+    completa; os tetos continuam existindo como trava de segurança
+    e, se atingidos, o resultado marca truncado em vez de fingir
+    que importou tudo.
+    """
+    dias = max((hoje - desde).days, 1)
+    if dias <= 90:
+        return PLUGGY_MAX_PAGINAS, PLUGGY_MAX_TRANSACOES, \
+            PLUGGY_MAX_TRANSACOES_TOTAL
+    fator = min(dias / 60, 20)
+    return (int(PLUGGY_MAX_PAGINAS * fator),
+            int(PLUGGY_MAX_TRANSACOES * fator),
+            int(PLUGGY_MAX_TRANSACOES_TOTAL * fator))
+
+# O conector MeuPluggy (Open Finance pessoal) devolve o nome do
+# AGREGADOR em connector.name, não o do banco. Nome de agregador
+# nunca é exibido como banco: vale instituição da API, código COMPE
+# da conta, nome personalizado do dono ou "Banco conectado N".
+NOMES_AGREGADORES = {"meupluggy", "pluggy", "meu pluggy"}
+
+# Código COMPE (bankData.transferNumber = compe/agência/conta) ->
+# instituição. Mapeamento público e genérico, só para nomear a
+# conexão quando a API não traz a instituição; o nome personalizado
+# do dono sempre vence. Sem dado pessoal aqui.
+BANCOS_POR_COMPE = {
+    "001": "Banco do Brasil", "033": "Santander", "041": "Banrisul",
+    "070": "BRB", "077": "Inter", "085": "Ailos", "102": "XP",
+    "104": "Caixa", "121": "Agibank", "133": "Cresol",
+    "136": "Unicred", "197": "Stone", "208": "BTG Pactual",
+    "212": "Banco Original", "218": "BS2", "237": "Bradesco",
+    "246": "ABC Brasil", "260": "Nubank", "290": "PagBank",
+    "301": "BPP", "318": "BMG", "323": "Mercado Pago",
+    "332": "AcessoBank", "335": "Digio", "336": "C6 Bank",
+    "341": "Itaú", "348": "Banco XP", "364": "Efí",
+    "380": "PicPay", "389": "Mercantil", "403": "Cora",
+    "422": "Safra", "461": "Asaas", "477": "Citibank",
+    "623": "Pan", "633": "Rendimento", "637": "Sofisa",
+    "643": "Pine", "655": "Neon", "707": "Daycoval",
+    "735": "Neon", "746": "Modal", "748": "Sicredi",
+    "756": "Sicoob", "818": "Mercado Pago",
+}
+
+# Apelidos públicos de instituições que costumam vir no nome da
+# conta/cartão da API (ex.: cartão "Itau Uniclass..."). Só nomeia a
+# conexão quando todas as contas apontam para a mesma instituição;
+# instituição de pagamento sem COMPE entra por aqui. Mapeamento
+# genérico, sem dado pessoal; o nome do dono sempre vence.
+APELIDOS_INSTITUICAO = {
+    "BANCO DO BRASIL": "Banco do Brasil", "SANTANDER": "Santander",
+    "BANRISUL": "Banrisul", "BRB": "BRB", "INTER": "Inter",
+    "AILOS": "Ailos", "CAIXA": "Caixa", "AGIBANK": "Agibank",
+    "CRESOL": "Cresol", "UNICRED": "Unicred", "STONE": "Stone",
+    "BTG": "BTG Pactual", "ORIGINAL": "Banco Original",
+    "BS2": "BS2", "BRADESCO": "Bradesco", "NUBANK": "Nubank",
+    "NU PAGAMENTOS": "Nubank", "PAGBANK": "PagBank",
+    "PAGSEGURO": "PagBank", "MERCADO PAGO": "Mercado Pago",
+    "DIGIO": "Digio", "C6": "C6 Bank", "ITAU": "Itaú",
+    "PICPAY": "PicPay", "CORA": "Cora", "SAFRA": "Safra",
+    "ASAAS": "Asaas", "PAN": "Pan", "SOFISA": "Sofisa",
+    "NEON": "Neon", "DAYCOVAL": "Daycoval", "MODAL": "Modal",
+    "SICREDI": "Sicredi", "SICOOB": "Sicoob", "XP": "XP",
+    "RECARGAPAY": "RecargaPay", "WILL BANK": "Will Bank",
+    "WILLBANK": "Will Bank", "NEXT": "Next", "99PAY": "99Pay",
+    "AME DIGITAL": "Ame Digital", "SUPERDIGITAL": "Superdigital",
+    "EFI": "Efí", "GERENCIANET": "Efí",
+}
+
+# itemId da Pluggy é UUID; aceita também ids alfanuméricos com hífen.
+# Qualquer outra coisa é descartada antes de ir para a URL.
+_RE_ITEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{7,63}")
+
+
+def pluggy_item_ids():
+    """Lista validada de itemIds (um por banco), sem duplicar.
+
+    PLUGGY_ITEM_IDS (vírgula) tem prioridade; sem ele, usa o
+    PLUGGY_ITEM_ID único. Teto de PLUGGY_MAX_ITENS bancos.
+    """
+    bruto = _secret("PLUGGY_ITEM_IDS") or _secret("PLUGGY_ITEM_ID") or ""
+    ids = []
+    for parte in str(bruto).split(","):
+        item = parte.strip()
+        if _RE_ITEM_ID.fullmatch(item) and item not in ids:
+            ids.append(item)
+        if len(ids) >= PLUGGY_MAX_ITENS:
+            break
+    return ids
+
+
+def pluggy_configurado():
+    return bool(_secret("PLUGGY_CLIENT_ID")
+                and _secret("PLUGGY_CLIENT_SECRET")
+                and pluggy_item_ids())
+
+
+def _pluggy_request(metodo, caminho, api_key=None, corpo=None):
+    """Chama a API da Pluggy. URL base fixa; nunca loga credenciais.
+
+    rejeita //host, /../, barra invertida e qualquer caminho
+    fora dos endpoints conhecidos, mesmo com a base fixa.
+    """
+    caminho = str(caminho or "")
+    if (not caminho.startswith("/") or caminho.startswith("//")
+            or ".." in caminho or "\\" in caminho or "://" in caminho
+            or not re.fullmatch(
+                r"/(auth|items/[A-Za-z0-9-]+|accounts|v2/transactions)"
+                r"(\?[A-Za-z0-9\-._~!$&'()*+,;=:@%/?]+)?", caminho)):
+        raise ValueError("caminho inválido")
+    dados = json.dumps(corpo).encode("utf-8") if corpo is not None else None
+    req = urllib.request.Request(PLUGGY_BASE + caminho, data=dados,
+                                 method=metodo)
+    req.add_header("Content-Type", "application/json")
+    if api_key:
+        req.add_header("X-API-KEY", api_key)
+    with urllib.request.urlopen(req, timeout=PLUGGY_TIMEOUT) as resp:
+        texto = _ler_limitado(resp)
+        return json.loads(texto) if texto else {}
+
+
+def pluggy_autenticar():
+    resposta = _pluggy_request("POST", "/auth", corpo={
+        "clientId": str(_secret("PLUGGY_CLIENT_ID")),
+        "clientSecret": str(_secret("PLUGGY_CLIENT_SECRET")),
+    })
+    api_key = resposta.get("apiKey")
+    if not api_key or not isinstance(api_key, str):
+        raise ValueError("autenticação sem apiKey")
+    return api_key
+
+
+# ---- Categorização automática transparente ----
+# Regras em ordem: a primeira que casa com a descrição decide, e o
+# nome da regra é mostrado na tela. Regras do dono (editáveis na aba
+# Análise) vêm antes de todas. "Banco" é só o último recurso, quando
+# nenhuma regra reconhece a descrição. Ajuste manual de categoria
+# (categoria_manual) nunca é sobrescrito pela reclassificação.
+
+def _sem_acento(texto):
+    texto = unicodedata.normalize("NFKD", str(texto or ""))
+    texto = "".join(c for c in texto if not unicodedata.combining(c))
+    return re.sub(r"\s+", " ", texto).upper().strip()
+
+
+# (nome da regra, categoria, regex sobre descrição sem acento,
+#  tipos em que vale; None = todos)
+REGRAS_CATEGORIA = [
+    ("Salário/adiantamento", "Salário e renda",
+     r"SALARIO|ADIANTAMENTO|PROVENTO|REMUNERACAO|FOLHA DE PAGAMENTO|"
+     r"PAGAMENTO DE SALARIO|13[Oº]? SALARIO|FERIAS|RESCISAO|"
+     r"VALE REFEICAO|VALE ALIMENTACAO|\bVR\b|\bVA\b", ("receita",)),
+    ("Aluguel e moradia", "Moradia",
+     r"ALUGUEL|CONDOMINIO|\bIPTU\b|IMOBILIARIA|LOCACAO", None),
+    ("Pagamento de fatura", "Fatura e boleto",
+     r"PAGAMENTO.*FATURA|FATURA.*CARTAO|PAGTO FATURA|"
+     r"PAGAMENTO CARTAO", None),
+    ("Boleto", "Fatura e boleto",
+     r"\bBOLETO\b|PAGAMENTO DE TITULO|PAGTO TITULO|CONVENIO", None),
+    ("Tarifas e juros", "Tarifas e juros",
+     r"\bTARIFA\b|\bTAXA\b|JUROS|\bIOF\b|ENCARGO|MULTA|"
+     r"CESTA DE SERVICO|MANUTENCAO DE CONTA|ANUIDADE", None),
+    ("Saque", "Saque",
+     r"\bSAQUE\b|CAIXA ELETRONICO|BANCO24HORAS|BANCO 24 HORAS", None),
+    ("Assinatura conhecida", "Assinaturas",
+     r"NETFLIX|SPOTIFY|AMAZON PRIME|YOUTUBE|ICLOUD|GOOGLE ONE|"
+     r"GOOGLE STORAGE|DISNEY|HBO|MAX\.COM|PARAMOUNT|GLOBOPLAY|"
+     r"APPLE\.COM|MICROSOFT|ADOBE|ASSINATURA|MENSALIDADE", None),
+    ("Pix/transferência", "Pix e transferências",
+     r"\bPIX\b|TRANSFERENCIA|\bTED\b|\bDOC\b|ENVIO PARA|"
+     r"RECEBIDO DE", None),
+    ("Investimento", "Investimentos",
+     r"TESOURO|\bCDB\b|APLICACAO|RESGATE|FUNDO DE INVESTIMENTO|"
+     r"POUPANCA|CORRETORA|DIVIDENDO|RENDIMENTO", None),
+    ("Parcela/empréstimo", "Dívidas e parcelas",
+     r"EMPRESTIMO|FINANCIAMENTO|PARCELA|CONSIGNADO|"
+     r"CREDITO PESSOAL", None),
+    ("Compra online", "Compras",
+     r"MERCADO LIVRE|MERCADOLIVRE|MERCADO PAGO", None),
+    ("Mercado e comida", "Alimentação",
+     r"SUPERMERCADO|MERCADO|ATACADAO|ASSAI|CARREFOUR|PAO DE ACUCAR|"
+     r"IFOOD|RESTAURANTE|PADARIA|LANCHONETE|PIZZARIA|"
+     r"MC DONALDS|MCDONALDS|BURGER|DELIVERY|FEIRA|ACOUGUE|"
+     r"HORTIFRUTI", None),
+    ("Saúde", "Saúde",
+     r"FARMACIA|DROGARIA|DENTISTA|CLINICA|HOSPITAL|"
+     r"PLANO DE SAUDE|LABORATORIO|MEDICO|PSICOLOG", None),
+    ("Transporte", "Transporte",
+     r"\bUBER\b|99APP|99 TECNOLOGIA|\bMETRO\b|ONIBUS|"
+     r"BILHETE UNICO|COMBUSTIVEL|POSTO DE GASOLINA|ESTACIONAMENTO|"
+     r"PEDAGIO|PASSAGEM|CPTM|RECARGA.*TRANSPORTE", None),
+    ("Contas e serviços", "Contas e serviços",
+     r"ENERGIA|ENEL|ELETROPAULO|SABESP|CONTA DE AGUA|"
+     r"CONTA DE LUZ|INTERNET|FIBRA|\bVIVO\b|\bCLARO\b|\bTIM\b|"
+     r"TELEFONE|CELULAR|GAS NATURAL|COMGAS", None),
+    ("Lazer", "Lazer",
+     r"CINEMA|\bSTEAM\b|PLAYSTATION|XBOX|INGRESSO|\bSHOW\b|"
+     r"\bBAR\b|BALADA|VIAGEM|HOTEL|AIRBNB|BOOKING", None),
+    ("Compra", "Compras",
+     r"COMPRA|SHOPEE|MERCADO LIVRE|MERCADOLIVRE|AMAZON|"
+     r"MAGAZINE|MAGALU|AMERICANAS|ALIEXPRESS|SHEIN|LOJA|"
+     r"DEBITO.*CARTAO|CARTAO.*DEBITO", None),
+]
+_REGRAS_COMPILADAS = [(nome, categoria, re.compile(padrao), tipos)
+                      for nome, categoria, padrao, tipos
+                      in REGRAS_CATEGORIA]
+
+
+def classificar_descricao(descricao, tipo="despesa", regras_usuario=None):
+    """Retorna (categoria, nome_da_regra). Regras do dono primeiro;
+    'Banco' só quando nenhuma regra reconhece a descrição."""
+    texto = _sem_acento(descricao)
+    for regra in regras_usuario or []:
+        termo = _sem_acento(regra.get("termo"))
+        categoria = _texto_seguro(regra.get("categoria"), 60)
+        if termo and categoria and termo in texto:
+            return categoria, f"Sua regra: “{regra['termo']}”"
+    for nome, categoria, padrao, tipos in _REGRAS_COMPILADAS:
+        if tipos and tipo not in tipos:
+            continue
+        if padrao.search(texto):
+            return categoria, nome
+    return "Banco", "Nenhuma regra reconheceu"
+
+
+def _categoria_banco(descricao, tipo):
+    regras, _origem = carregar_regras_categoria()
+    return classificar_descricao(descricao, tipo, regras)[0]
+
+
+# Regras do dono: lista [{termo, categoria}] na tabela configuracao
+# (chave regras_categoria) com cópia local em meta, mesmo padrão da
+# classificação de contas. Sem a tabela, degrada para local.
+_REGRAS_CACHE = {"dados": None, "origem": None}
+
+
+def validar_regras_categoria(bruta):
+    if bruta is None:
+        return []
+    itens = bruta.get("regras", bruta) if isinstance(bruta, dict) \
+        else bruta
+    if not isinstance(itens, list) or len(itens) > 200:
+        raise ValueError("regras inválidas")
+    resultado = []
+    for item in itens:
+        if not isinstance(item, dict):
+            continue
+        termo = _texto_seguro(item.get("termo"), 60)
+        categoria = _texto_seguro(item.get("categoria"), 60)
+        if termo and categoria:
+            resultado.append({"termo": termo, "categoria": categoria})
+    return resultado
+
+
+def carregar_regras_categoria(forcar=False):
+    """Retorna (regras, origem). Nunca derruba a tela."""
+    if _REGRAS_CACHE["dados"] is not None and not forcar:
+        return _REGRAS_CACHE["dados"], _REGRAS_CACHE["origem"]
+    dados, origem = None, "local"
+    if USA_SUPABASE:
+        try:
+            linhas = _supabase_request(
+                "GET", "configuracao?select=valor"
+                       "&chave=eq.regras_categoria&limit=1")
+            if linhas:
+                dados = validar_regras_categoria(
+                    json.loads(linhas[0]["valor"]))
+                origem = "supabase"
+        except Exception:
+            dados = None
+    if dados is None:
+        try:
+            conn = conectar()
+            linha = conn.execute(
+                "SELECT valor FROM meta"
+                " WHERE chave = 'regras_categoria'").fetchone()
+            conn.close()
+            if linha:
+                dados = validar_regras_categoria(json.loads(linha[0]))
+                origem = "local-fallback" if USA_SUPABASE else "local"
+        except (sqlite3.Error, ValueError, TypeError):
+            dados = None
+    if dados is None:
+        dados = []
+        origem = "local-fallback" if USA_SUPABASE else "local"
+    _REGRAS_CACHE.update(dados=dados, origem=origem)
+    return dados, origem
+
+
+def salvar_regras_categoria(regras):
+    """Persiste as regras do dono. Retorna onde gravou."""
+    regras = validar_regras_categoria(regras)
+    texto = json.dumps({"versao": 1, "regras": regras},
+                       ensure_ascii=False)
+    onde = "local"
+    if USA_SUPABASE:
+        try:
+            _supabase_request(
+                "POST", "configuracao",
+                {"chave": "regras_categoria", "valor": texto},
+                prefer="resolution=merge-duplicates,return=minimal")
+            onde = "supabase"
+        except Exception:
+            onde = "local-fallback"
+    conn = conectar()
+    conn.execute(
+        "INSERT INTO meta (chave, valor) VALUES ('regras_categoria', ?)"
+        " ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
+        (texto,))
+    conn.commit()
+    conn.close()
+    _REGRAS_CACHE.update(dados=regras, origem=onde)
+    registrar_auditoria("regras_categoria", f"quantidade={len(regras)}")
+    return onde
+
+
+def reclassificar_importados(lancamentos):
+    """Reaplica as regras aos lançamentos importados do banco.
+
+    Manual vence: categoria ajustada pelo dono (categoria_manual)
+    nunca muda. Lançamento manual (sem origem de banco) também não.
+    Retorna {alterados, mantidos_manuais, sem_regra}."""
+    regras, _origem = carregar_regras_categoria()
+    alterados = mantidos = sem_regra = 0
+    for lanc in lancamentos:
+        importado = bool(lanc.get("banco")) or str(
+            lanc.get("origem_id") or "").startswith("pluggy:")
+        if not importado:
+            continue
+        if int(lanc.get("categoria_manual") or 0):
+            mantidos += 1
+            continue
+        categoria, _regra = classificar_descricao(
+            lanc.get("descricao"), lanc.get("tipo") or "despesa", regras)
+        if categoria == "Banco":
+            sem_regra += 1
+        if categoria != lanc.get("categoria"):
+            atualizar_categoria(lanc["id"], categoria, manual=False)
+            lanc["categoria"] = categoria
+            alterados += 1
+    registrar_auditoria("reclassificar_importados",
+                        f"alterados={alterados}")
+    return {"alterados": alterados, "mantidos_manuais": mantidos,
+            "sem_regra": sem_regra}
+
+
+def mapear_transacao_pluggy(transacao, tipo_conta="BANK"):
+    """Converte uma transação da Pluggy em lançamento validado.
+
+    Retorna dict pronto para inserir_lancamento ou None se inválida.
+    Conta bancária: valor positivo = receita, negativo = despesa.
+    Cartão de crédito (CREDIT): sinal invertido na API da Pluggy
+    (positivo = compra/despesa, negativo = pagamento da fatura).
+    """
+    if not isinstance(transacao, dict):
+        return None
+    trans_id = _texto_seguro(transacao.get("id"), 200)
+    if not trans_id:
+        return None
+    if isinstance(transacao.get("amount"), bool):
+        return None
+    try:
+        valor_bruto = float(transacao.get("amount"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(valor_bruto) or valor_bruto == 0:
+        return None
+    if str(tipo_conta).upper() == "CREDIT":
+        valor_bruto = -valor_bruto
+    tipo = "receita" if valor_bruto > 0 else "despesa"
+    descricao = _texto_seguro(transacao.get("description")
+                              or transacao.get("descriptionRaw")
+                              or "Transação bancária")
+    data_iso = str(transacao.get("date") or "")[:10]
+    try:
+        (data_iso, tipo, categoria, descricao, valor,
+         pagamento) = validar_lancamento(
+            data_iso, tipo, _categoria_banco(descricao, tipo), descricao,
+            abs(valor_bruto), "Pix" if "pix" in descricao.lower()
+            else "Débito")
+    except ValueError:
+        return None
+    return {"data": data_iso, "tipo": tipo, "categoria": categoria,
+            "descricao": descricao, "valor": valor, "pagamento": pagamento,
+            "origem_id": f"pluggy:{trans_id}"}
+
+
+def _eh_nome_agregador(nome):
+    limpo = re.sub(r"[^a-z ]", "", str(nome or "").lower()).strip()
+    return limpo in NOMES_AGREGADORES
+
+
+def _nome_instituicao_item(item):
+    """Instituição real do item Pluggy, ou "" se só houver agregador.
+
+    Ordem: institutionName (conector/item), institution.name e por
+    fim connector.name quando ele é a instituição (conectores
+    diretos). "MeuPluggy"/"Pluggy" são descartados sempre.
+    """
+    if not isinstance(item, dict):
+        return ""
+    conector = item.get("connector") or {}
+    candidatos = [
+        conector.get("institutionName"),
+        item.get("institutionName"),
+        (conector.get("institution") or {}).get("name")
+        if isinstance(conector.get("institution"), dict) else None,
+        (item.get("institution") or {}).get("name")
+        if isinstance(item.get("institution"), dict) else None,
+        conector.get("name"),
+    ]
+    for candidato in candidatos:
+        nome = _texto_seguro(candidato, 60)
+        if nome and not _eh_nome_agregador(nome):
+            return nome
+    return ""
+
+
+def _nome_banco_por_contas(contas):
+    """Instituição identificada pelas contas da conexão, ou "".
+
+    Ordem por conta: código COMPE de bankData.transferNumber
+    ("compe/agência/conta"), campo de instituição da conta quando
+    a API traz, e apelido público no nome/marketingName da conta
+    (cartão costuma vir "Itau Uniclass...", instituição de
+    pagamento sem COMPE aparece no nome). Só aceita quando todas
+    as contas identificadas apontam para a mesma instituição
+    (conexão MeuPluggy pode juntar bancos): ambíguo devolve "",
+    para o dono renomear em vez de o app inventar.
+    """
+    nomes = set()
+    for conta in contas or []:
+        if not isinstance(conta, dict):
+            continue
+        dados = conta.get("bankData") or {}
+        transferencia = str(dados.get("transferNumber") or "")
+        compe = transferencia.split("/")[0].strip().zfill(3)
+        if compe in BANCOS_POR_COMPE:
+            nomes.add(BANCOS_POR_COMPE[compe])
+            continue
+        candidatos = [
+            conta.get("institutionName"),
+            (conta.get("institution") or {}).get("name")
+            if isinstance(conta.get("institution"), dict) else None,
+            dados.get("institutionName"),
+        ]
+        identificado = ""
+        for candidato in candidatos:
+            nome = _texto_seguro(candidato, 60)
+            if nome and not _eh_nome_agregador(nome):
+                identificado = nome
+                break
+        if not identificado:
+            texto_conta = _sem_acento(
+                f"{conta.get('name') or ''} "
+                f"{conta.get('marketingName') or ''}")
+            achados = {
+                instituicao
+                for apelido, instituicao in APELIDOS_INSTITUICAO.items()
+                if re.search(rf"\b{re.escape(apelido)}\b",
+                             texto_conta)}
+            if len(achados) == 1:
+                identificado = achados.pop()
+            elif len(achados) > 1:
+                nomes.update(achados)
+                continue
+        if identificado:
+            nomes.add(identificado)
+    return nomes.pop() if len(nomes) == 1 else ""
+
+
+def atualizar_lancamento_importado(lanc_id, descricao, categoria,
+                                   banco, conta):
+    """Atualiza descrição/categoria automática de um lançamento já
+    importado. Categoria ajustada manualmente nunca é tocada
+    (quem chama confere categoria_manual)."""
+    corpo = {"descricao": _texto_seguro(descricao, TEXTO_MAXIMO),
+             "categoria": _texto_seguro(categoria, 60),
+             "banco": _texto_seguro(banco, 60),
+             "conta": _texto_seguro(conta, 80)}
+    if USA_SUPABASE:
+        try:
+            _supabase_request(
+                "PATCH", f"lancamentos?id=eq.{int(lanc_id)}", corpo)
+            return True
+        except Exception:
+            return False
+    conn = conectar()
+    conn.execute(
+        "UPDATE lancamentos SET descricao = ?, categoria = ?,"
+        " banco = ?, conta = ? WHERE id = ?",
+        (corpo["descricao"], corpo["categoria"], corpo["banco"],
+         corpo["conta"], int(lanc_id)))
+    conn.commit()
+    conn.close()
+    return True
+
+
+def _nome_instituicao(buscar, api_key, item_id, contas=None,
+                      indice=None):
+    """(nome de exibição, nome original da API) da conexão.
+
+    Nome personalizado do dono vence; depois instituição da API;
+    depois COMPE das contas; por fim "Banco conectado N" (nunca o
+    nome do agregador). Falha aqui não derruba a sincronização.
+    """
+    original = ""
+    try:
+        item = buscar("GET", "/items/" + urllib.parse.quote(item_id,
+                                                            safe=""),
+                      api_key)
+        original = _nome_instituicao_item(item)
+        if not original:
+            conector = item.get("connector") or {}
+            bruto = _texto_seguro(conector.get("name"), 60)
+            original = bruto  # pode ser o agregador; só p/ casar dados
+    except Exception:
+        original = ""
+    personalizado = nome_personalizado_banco(
+        indice=indice, item_id=item_id)
+    if personalizado:
+        return personalizado, original
+    if original and not _eh_nome_agregador(original):
+        return original, original
+    por_compe = _nome_banco_por_contas(contas)
+    if por_compe:
+        return por_compe, original
+    generico = (f"Banco conectado {indice + 1}"
+                if indice is not None else "Banco conectado")
+    return generico, original
+
+
+def _rotulo_conta(conta):
+    """Nome da conta + no máximo os últimos 4 dígitos do número."""
+    numero = re.sub(r"\D", "", str(conta.get("number") or ""))
+    rotulo = _texto_seguro(conta.get("name") or "Conta", 60)
+    if numero:
+        rotulo += f" ····{numero[-4:]}"
+    return rotulo
+
+
+def _numero_ou_none(valor):
+    if isinstance(valor, bool) or not isinstance(valor, (int, float)):
+        return None
+    valor = float(valor)
+    return round(valor, 2) if math.isfinite(valor) else None
+
+
+def _data_iso_ou_none(valor):
+    try:
+        return date.fromisoformat(str(valor)[:10]).isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+def _extras_saldo(bruto):
+    """Dados de cartão guardados junto do saldo (7º item).
+
+    Só primitivos validados: vencimento/mínimo do creditData,
+    fatura fechada mais recente do endpoint de faturas e o estado
+    dessa leitura, para a tela declarar quando a API não trouxe
+    a fatura em vez de ficar em silêncio.
+    """
+    if not isinstance(bruto, dict):
+        return {}
+    extras = {}
+    for campo in ("vencimento_fatura", "fatura_fechada_vencimento"):
+        data_iso = _data_iso_ou_none(bruto.get(campo))
+        if data_iso:
+            extras[campo] = data_iso
+    for campo in ("pagamento_minimo", "fatura_fechada_valor"):
+        numero = _numero_ou_none(bruto.get(campo))
+        if numero is not None:
+            extras[campo] = numero
+    status = _texto_seguro(bruto.get("fatura_api_status"), 20)
+    if status in ("ok", "sem_fatura", "erro", "indisponivel"):
+        extras["fatura_api_status"] = status
+    if bruto.get("saldo_api_ausente"):
+        extras["saldo_api_ausente"] = True
+    return extras
+
+
+def _item_saldo(item):
+    """Normaliza um saldo guardado.
+
+    Retorna (rótulo, saldo, hash, tipo, limite, limite_disponível,
+    extras). Formatos antigos [rótulo, saldo] e [rótulo, saldo,
+    hash] convivem com os novos, que trazem tipo/subtipo do
+    Pluggy (ex.: "CREDIT/CREDIT_CARD"), limite de crédito e
+    limite disponível do creditData e, no 7º item, vencimento,
+    pagamento mínimo e fatura fechada. Limite NUNCA é saldo:
+    fica separado para a tela mostrar como limite, fora do
+    disponível. Hash ausente vira "".
+    """
+    try:
+        rotulo = _texto_seguro(item[0], 80) or "Conta"
+        saldo = float(item[1])
+        if not math.isfinite(saldo):
+            saldo = 0.0
+        conta_hash = (_texto_seguro(item[2], 32)
+                      if len(item) > 2 else "")
+        if not re.fullmatch(r"[0-9a-f]{0,32}", conta_hash):
+            conta_hash = ""
+        tipo = _texto_seguro(item[3], 60).upper() if len(item) > 3 else ""
+        if not re.fullmatch(r"[A-Z0-9_/]{0,60}", tipo):
+            tipo = ""
+        limite = _numero_ou_none(item[4]) if len(item) > 4 else None
+        limite_disp = (_numero_ou_none(item[5])
+                       if len(item) > 5 else None)
+        extras = _extras_saldo(item[6]) if len(item) > 6 else {}
+        return (rotulo, round(saldo, 2), conta_hash, tipo,
+                limite, limite_disp, extras)
+    except (TypeError, ValueError, IndexError):
+        return "Conta", 0.0, "", "", None, None, {}
+
+
+def _eh_conta_cartao(tipo_conta="", rotulo="", extras=None,
+                     limite=None):
+    """Cartão de crédito, mesmo quando o tipo vem disfarçado.
+
+    Além de CREDIT/CREDIT_CARD, conta com creditData (limite ou
+    vencimento de fatura) é cartão: alguns conectores devolvem o
+    cartão como conta de pagamento e ele sumia de Dívidas.
+    """
+    tipo = str(tipo_conta or "").upper()
+    if "CREDIT" in tipo or "CARTAO" in tipo or "CARD" in tipo:
+        return True
+    extras = extras or {}
+    if limite is not None or extras.get("vencimento_fatura") \
+            or extras.get("pagamento_minimo") is not None:
+        return True
+    return "cartão de crédito" in str(rotulo or "").lower()
+
+
+def fatura_do_cartao(saldo, limite=None, limite_disponivel=None,
+                     extras=None):
+    """Valor da fatura em aberto do cartão, ou None sem fatura.
+
+    Pela documentação do Pluggy, em conta CREDIT o saldo é a
+    fatura aberta ainda não paga. Duas exceções tratadas aqui:
+    - saldo igual ao limite com limite todo disponível é só o
+      limite exibido como saldo (não é dívida);
+    - saldo zerado/ausente com limite usado (limite menos
+      disponível) é fatura que o conector não pôs no saldo:
+      vale o limite usado, declarado como fonte.
+    Limite sem fatura retorna None: limite não vira dívida.
+    Retorna (valor_ou_None, fonte).
+    """
+    extras = extras or {}
+    saldo = round(float(saldo or 0), 2)
+    usado = None
+    if limite is not None and limite_disponivel is not None:
+        usado = round(float(limite) - float(limite_disponivel), 2)
+    if saldo > 0:
+        if (limite is not None and limite_disponivel is not None
+                and abs(saldo - float(limite)) < 0.01
+                and float(limite_disponivel) >= float(limite) - 0.01):
+            return None, "limite_sem_fatura"
+        return saldo, "saldo_cartao"
+    if usado is not None and usado > 0:
+        return usado, "limite_usado"
+    minimo = extras.get("pagamento_minimo")
+    if minimo is not None and float(minimo) > 0:
+        # Há pagamento mínimo sem saldo nem limite usado: existe
+        # fatura, mas o total não veio. Não inventar o total.
+        return None, "fatura_sem_total"
+    return None, "sem_fatura"
+
+
+def _fatura_fechada_pluggy(buscar, api_key, conta_id):
+    """Fatura fechada mais recente do cartão, melhor esforço.
+
+    GET /bills?accountId= devolve as faturas fechadas (total e
+    vencimento) nas conexões que suportam o produto. Falha ou
+    lista vazia não derruba a sincronização: o estado volta
+    declarado para a tela mostrar por banco.
+    Retorna (extras, status).
+    """
+    try:
+        resposta = buscar(
+            "GET", "/bills?accountId="
+            + urllib.parse.quote(str(conta_id), safe=""), api_key)
+    except Exception:
+        return {}, "erro"
+    faturas = []
+    for fatura in (resposta or {}).get("results") or []:
+        if not isinstance(fatura, dict):
+            continue
+        vencimento = _data_iso_ou_none(fatura.get("dueDate"))
+        total = _numero_ou_none(fatura.get("totalAmount"))
+        if vencimento and total is not None:
+            faturas.append((vencimento, total, fatura))
+    if not faturas:
+        return {}, "sem_fatura"
+    vencimento, total, fatura = max(faturas, key=lambda f: f[0])
+    extras = {"fatura_fechada_vencimento": vencimento,
+              "fatura_fechada_valor": total}
+    minimo = _numero_ou_none(fatura.get("minimumPaymentAmount"))
+    if minimo is not None:
+        extras["pagamento_minimo"] = minimo
+    return extras, "ok"
+
+
+def _sincronizar_item(api_key, item_id, indice, hoje, desde, buscar,
+                      existentes, orcamento, progresso=None,
+                      existentes_por_origem=None):
+    """Sincroniza um banco. Levanta exceção em erro (quem chama isola).
+
+    orcamento: lista [restante] com o teto total compartilhado.
+    """
+    contas_resp = buscar(
+        "GET", "/accounts?itemId=" + urllib.parse.quote(item_id, safe=""),
+        api_key)
+    contas = contas_resp.get("results") or []
+    banco, banco_original = _nome_instituicao(
+        buscar, api_key, item_id, contas=contas, indice=indice)
+    novas = repetidas = ignoradas = atualizadas = 0
+    saldos = []
+    datas_vistas = []
+    paginas_lidas = 0
+    truncado = False
+    max_paginas, max_transacoes, _max_total = _tetos_importacao(
+        desde, hoje)
+    existentes_por_origem = existentes_por_origem or {}
+    if len(contas) > PLUGGY_MAX_CONTAS:
+        truncado = True  # conta além do teto: tela declara
+    for conta in contas[:PLUGGY_MAX_CONTAS]:
+        if not isinstance(conta, dict) or not conta.get("id"):
+            continue
+        rotulo = _rotulo_conta(conta)
+        # Toda conta entra no retrato, mesmo sem saldo numérico:
+        # antes, cartão com balance ausente/nulo simplesmente
+        # sumia da sincronização e a fatura nunca aparecia em
+        # Dívidas. Saldo ausente vira 0 declarado, não some.
+        saldo_api = conta.get("balance")
+        tem_saldo = (isinstance(saldo_api, (int, float))
+                     and not isinstance(saldo_api, bool)
+                     and math.isfinite(float(saldo_api)))
+        # Hash curto do id da conta: identificador estável para a
+        # classificação, sem guardar id nem número completos.
+        conta_hash = hashlib.sha256(
+            str(conta["id"]).encode("utf-8")).hexdigest()[:16]
+        tipo_conta = "/".join(
+            _texto_seguro(conta.get(campo), 40).upper()
+            for campo in ("type", "subtype")
+            if conta.get(campo))
+        # Cartão: o limite mora em creditData e nunca é saldo.
+        # Guardado separado, com vencimento e pagamento mínimo,
+        # para a fatura aparecer em Dívidas com vencimento.
+        credito = conta.get("creditData") or {}
+        if not isinstance(credito, dict):
+            credito = {}
+        limite = _numero_ou_none(credito.get("creditLimit"))
+        limite_disp = _numero_ou_none(
+            credito.get("availableCreditLimit"))
+        extras = {}
+        vencimento = _data_iso_ou_none(
+            credito.get("balanceDueDate"))
+        if vencimento:
+            extras["vencimento_fatura"] = vencimento
+        minimo = _numero_ou_none(credito.get("minimumPayment"))
+        if minimo is not None:
+            extras["pagamento_minimo"] = minimo
+        if not tem_saldo:
+            extras["saldo_api_ausente"] = True
+        if _eh_conta_cartao(tipo_conta, rotulo, extras, limite):
+            extras_fatura, status_fatura = _fatura_fechada_pluggy(
+                buscar, api_key, conta["id"])
+            extras.update(extras_fatura)
+            extras["fatura_api_status"] = status_fatura
+            if not extras.get("vencimento_fatura") and extras.get(
+                    "fatura_fechada_vencimento"):
+                extras["vencimento_fatura"] = extras[
+                    "fatura_fechada_vencimento"]
+        saldos.append((rotulo,
+                       float(saldo_api) if tem_saldo else 0.0,
+                       conta_hash, tipo_conta,
+                       limite, limite_disp, extras))
+        conta_id = urllib.parse.quote(str(conta["id"]), safe="")
+        caminho = (f"/v2/transactions?accountId={conta_id}"
+                   f"&dateFrom={desde.isoformat()}&dateTo={hoje.isoformat()}")
+        for _pagina in range(max_paginas):
+            if (novas + repetidas + ignoradas >= max_transacoes
+                    or orcamento[0] <= 0):
+                truncado = True
+                break
+            pagina = buscar("GET", caminho, api_key)
+            paginas_lidas += 1
+            if progresso:
+                progresso({"indice": indice, "banco": banco,
+                           "conta": rotulo,
+                           "paginas": paginas_lidas,
+                           "novas": novas, "repetidas": repetidas})
+            for transacao in pagina.get("results") or []:
+                if (novas + repetidas + ignoradas >= max_transacoes
+                        or orcamento[0] <= 0):
+                    truncado = True
+                    break
+                orcamento[0] -= 1
+                lanc = mapear_transacao_pluggy(transacao,
+                                               conta.get("type") or "BANK")
+                if lanc is None:
+                    ignoradas += 1
+                    continue
+                datas_vistas.append(lanc["data"])
+                if lanc["origem_id"] in existentes:
+                    repetidas += 1
+                    # Já existia: atualiza descrição/categoria
+                    # automática, sem sobrescrever ajuste manual.
+                    antigo = existentes_por_origem.get(
+                        lanc["origem_id"])
+                    if antigo and not int(
+                            antigo.get("categoria_manual") or 0):
+                        if (antigo.get("descricao")
+                                != lanc["descricao"]
+                                or antigo.get("categoria")
+                                != lanc["categoria"]
+                                or (antigo.get("banco") or "")
+                                != banco
+                                or (antigo.get("conta") or "")
+                                != rotulo):
+                            if atualizar_lancamento_importado(
+                                    antigo["id"], lanc["descricao"],
+                                    lanc["categoria"], banco,
+                                    rotulo):
+                                atualizadas += 1
+                                antigo.update(
+                                    descricao=lanc["descricao"],
+                                    categoria=lanc["categoria"],
+                                    banco=banco, conta=rotulo)
+                else:
+                    criou = inserir_lancamento(
+                        lanc["data"], lanc["tipo"], lanc["categoria"],
+                        lanc["descricao"], lanc["valor"], lanc["pagamento"],
+                        recorrente=0, pago=1, origem_id=lanc["origem_id"],
+                        banco=banco, conta=rotulo)
+                    existentes.add(lanc["origem_id"])
+                    if criou:
+                        novas += 1
+                    else:
+                        repetidas += 1
+            proxima = pagina.get("next")
+            if not proxima or not isinstance(proxima, str):
+                break
+            if _pagina == max_paginas - 1:
+                truncado = True
+            # O cursor "next" vem como query string da Pluggy. Só aceita
+            # caracteres de query: nada de trocar de caminho/host.
+            consulta = proxima[1:] if proxima.startswith("?") else proxima
+            if not re.fullmatch(r"[A-Za-z0-9\-._~!$&'()*+,;=:@%/?]+",
+                                consulta) or ".." in consulta:
+                break
+            caminho = "/v2/transactions?" + consulta
+    return {"indice": indice, "banco": banco,
+            "banco_original": banco_original,
+            "item_hash": _hash_item(item_id),
+            "novas": novas, "atualizadas": atualizadas,
+            "repetidas": repetidas, "ignoradas": ignoradas,
+            "desde_solicitado": desde.isoformat(),
+            "ate_solicitado": hoje.isoformat(),
+            "data_mais_antiga": (min(datas_vistas)
+                                 if datas_vistas else None),
+            "data_mais_recente": (max(datas_vistas)
+                                  if datas_vistas else None),
+            "paginas": paginas_lidas, "truncado": truncado,
+            "saldos": saldos,
+            "saldo_total": round(
+                sum(item[1] for item in saldos
+                    if not _eh_conta_cartao(
+                        item[3], item[0], item[6], item[4])), 2),
+            "erro": False}
+
+
+def sincronizar_pluggy(hoje=None, autenticar=None, buscar=None,
+                       item_ids=None, apenas_indice=None,
+                       desde=None, progresso=None):
+    """Importa desde a data escolhida (padrão: últimos 60 dias).
+
+    apenas_indice sincroniza só aquele banco (posição na lista de
+    itemIds). Erro em um banco não derruba os outros: o resultado
+    dele vem com erro=True e a interface mostra mensagem
+    genérica. O período vai para a API (dateFrom/dateTo) com
+    paginação completa até os tetos do período; cada banco devolve
+    o período efetivamente entregue (data mais antiga/recente),
+    porque cada instituição/Open Finance limita o histórico.
+    """
+    hoje = hoje or date.today()
+    desde = desde or (hoje - timedelta(days=PLUGGY_DIAS))
+    if isinstance(desde, datetime):
+        desde = desde.date()
+    desde = min(max(desde, hoje - timedelta(
+        days=365 * PLUGGY_ANOS_MAXIMOS)), hoje)
+    autenticar = autenticar or pluggy_autenticar
+    buscar = buscar or _pluggy_request
+    ids = item_ids if item_ids is not None else pluggy_item_ids()
+    ids = [i for i in ids if _RE_ITEM_ID.fullmatch(str(i))]
+    if len(ids) > PLUGGY_MAX_ITENS:
+        _avisar_dados(
+            f"Há {len(ids)} bancos conectados e o teto de "
+            f"sincronização é {PLUGGY_MAX_ITENS}; "
+            f"{len(ids) - PLUGGY_MAX_ITENS} banco(s) ficaram de "
+            "fora desta sincronização.")
+        ids = ids[:PLUGGY_MAX_ITENS]
+    if apenas_indice is not None:
+        alvos = [(apenas_indice, ids[apenas_indice])]
+    else:
+        alvos = list(enumerate(ids))
+    ja_importados = [l for l in listar_lancamentos(
+        incluir_excluidos=True, limite=LISTAGEM_MAXIMA)
+        if l.get("origem_id")]
+    existentes = {str(l["origem_id"]) for l in ja_importados}
+    existentes_por_origem = {str(l["origem_id"]): l
+                             for l in ja_importados}
+    orcamento = [_tetos_importacao(desde, hoje)[2]]
+    bancos = []
+    try:
+        api_key = autenticar()
+    except Exception:
+        api_key = None
+    for indice, item_id in alvos:
+        if api_key is None:
+            bancos.append({"indice": indice,
+                           "banco": (nome_personalizado_banco(
+                               indice=indice, item_id=item_id)
+                               or f"Banco conectado {indice + 1}"),
+                           "banco_original": "",
+                           "item_hash": _hash_item(item_id),
+                           "novas": 0, "atualizadas": 0,
+                           "repetidas": 0, "ignoradas": 0,
+                           "desde_solicitado": desde.isoformat(),
+                           "ate_solicitado": hoje.isoformat(),
+                           "data_mais_antiga": None,
+                           "data_mais_recente": None,
+                           "paginas": 0, "truncado": False,
+                           "saldos": [], "saldo_total": 0.0, "erro": True})
+            continue
+        try:
+            if progresso:
+                progresso({"indice": indice, "banco": "",
+                           "conta": "", "paginas": 0, "novas": 0,
+                           "repetidas": 0, "inicio_banco": True,
+                           "total_bancos": len(alvos)})
+            bancos.append(_sincronizar_item(
+                api_key, str(item_id), indice, hoje, desde, buscar,
+                existentes, orcamento, progresso=progresso,
+                existentes_por_origem=existentes_por_origem))
+        except Exception:
+            # Erro isolado: consentimento vencido num banco não pode
+            # impedir os outros de sincronizar. Sem detalhe interno.
+            bancos.append({"indice": indice,
+                           "banco": (nome_personalizado_banco(
+                               indice=indice, item_id=item_id)
+                               or f"Banco conectado {indice + 1}"),
+                           "banco_original": "",
+                           "item_hash": _hash_item(item_id),
+                           "novas": 0, "atualizadas": 0,
+                           "repetidas": 0, "ignoradas": 0,
+                           "desde_solicitado": desde.isoformat(),
+                           "ate_solicitado": hoje.isoformat(),
+                           "data_mais_antiga": None,
+                           "data_mais_recente": None,
+                           "paginas": 0, "truncado": False,
+                           "saldos": [], "saldo_total": 0.0, "erro": True})
+    # Depois de importar, marca pares de transferência entre contas
+    # próprias para não inflar receita/despesa na análise.
+    internas = aplicar_transferencias_internas()
+    registrar_auditoria(
+        "sincronizacao",
+        f"bancos={len(bancos)} novas={sum(b['novas'] for b in bancos)} "
+        f"erros={sum(1 for b in bancos if b['erro'])}")
+    return {
+        "novas": sum(b["novas"] for b in bancos),
+        "atualizadas": sum(b.get("atualizadas", 0) for b in bancos),
+        "repetidas": sum(b["repetidas"] for b in bancos),
+        "ignoradas": sum(b["ignoradas"] for b in bancos),
+        "desde": desde.isoformat(), "ate": hoje.isoformat(),
+        "saldos": [(f"{b['banco']} · {rotulo}", saldo)
+                   for b in bancos
+                   for rotulo, saldo, _h, _t, _lim, _ld, _ex in map(_item_saldo,
+                                                    b["saldos"])],
+        "saldo_total": round(sum(b["saldo_total"] for b in bancos), 2),
+        "bancos": bancos,
+        "transferencias_internas": internas,
+    }
+
+
+# ---- Saldos consolidados da última sincronização (tabela meta) ----
+# Guardados localmente para a Visão mostrar o saldo real sem chamar a
+# API a cada abertura. No Supabase os lançamentos são permanentes, mas
+# este retrato de saldos continua local: ressincronizar atualiza.
+
+def _quando_iso(quando=None):
+    """Data/hora da sincronização em ISO (aceita date/datetime/str)."""
+    if quando is None:
+        return datetime.now().isoformat(timespec="minutes")
+    if isinstance(quando, datetime):
+        return quando.isoformat(timespec="minutes")
+    if isinstance(quando, date):
+        return quando.isoformat()
+    return str(quando)
+
+
+def _formatar_quando(valor):
+    """'05/03/2026 às 17:05', só a data, ou '—' sem registro."""
+    texto = str(valor or "").strip()
+    if not texto:
+        return "—"
+    try:
+        momento = datetime.fromisoformat(texto)
+    except ValueError:
+        return "—"
+    if "T" in texto or " " in texto:
+        return momento.strftime("%d/%m/%Y às %H:%M")
+    return momento.strftime("%d/%m/%Y")
+
+
+def salvar_saldos_bancos(bancos, quando=None):
+    """Mescla os saldos por posição do banco, preservando os demais.
+
+    Cada banco guarda a própria data/hora de sincronização: o
+    painel de últimos valores mostra quando cada conta foi lida,
+    sem fingir que banco não ressincronizado está fresco.
+    """
+    quando_iso = _quando_iso(quando)
+    atuais = carregar_saldos_bancos()
+    por_indice = {b["indice"]: b for b in atuais["bancos"]}
+    for banco in bancos:
+        if banco.get("erro"):
+            continue
+        por_indice[banco["indice"]] = {
+            "indice": banco["indice"], "banco": banco["banco"],
+            "banco_original": banco.get("banco_original") or "",
+            "item_hash": banco.get("item_hash") or "",
+            "quando": quando_iso,
+            "saldo_total": banco["saldo_total"],
+            "saldos": [list(_item_saldo(item))
+                       for item in banco["saldos"]],
+        }
+    registro = {
+        "quando": quando_iso,
+        "bancos": [por_indice[i] for i in sorted(por_indice)],
+    }
+    registro["saldo_total"] = round(
+        sum(b["saldo_total"] for b in registro["bancos"]), 2)
+    conn = conectar()
+    conn.execute(
+        "INSERT INTO meta (chave, valor) VALUES ('saldos_bancos', ?)"
+        " ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
+        (json.dumps(registro),))
+    conn.commit()
+    conn.close()
+    return registro
+
+
+def carregar_saldos_bancos():
+    try:
+        registro = _carregar_saldos_brutos()
+        # Banco removido dos secrets não vira fantasma somando no
+        # disponível: só índices da lista atual de conexões.
+        if pluggy_configurado():
+            total = len(pluggy_item_ids())
+            registro["bancos"] = [
+                b for b in registro.get("bancos") or []
+                if isinstance(b.get("indice"), int)
+                and 0 <= b["indice"] < total]
+        return registro
+    except Exception:
+        return {"quando": None, "bancos": [], "saldo_total": 0.0}
+
+
+def _carregar_saldos_brutos():
+    try:
+        conn = conectar()
+        linha = conn.execute(
+            "SELECT valor FROM meta WHERE chave = 'saldos_bancos'"
+        ).fetchone()
+        conn.close()
+        if linha:
+            registro = json.loads(linha[0])
+            if isinstance(registro, dict) and isinstance(
+                    registro.get("bancos"), list):
+                return _aplicar_nomes_bancos_saldos(registro)
+    except (sqlite3.Error, ValueError, TypeError):
+        pass
+    return {"quando": None, "bancos": [], "saldo_total": 0.0}
+
+
+# ---- Nome de cada banco (nunca o nome do agregador) ----
+# Cada conexão tem nome próprio na tela: instituição da API, COMPE
+# ou nome personalizado do dono (seção Banco), que vence sempre e
+# persiste na tabela "configuracao" (chave nomes_bancos) com cópia
+# local em meta, igual à classificação de contas. A chave da
+# conexão é o hash curto do itemId (itemId completo nunca é
+# guardado); conexões sincronizadas antes disso casam pelo índice.
+
+_NOMES_BANCOS_CACHE = {"dados": None, "origem": None}
+
+
+def _hash_item(item_id):
+    if not item_id:
+        return ""
+    return hashlib.sha256(
+        str(item_id).encode("utf-8")).hexdigest()[:16]
+
+
+def _chave_conexao(indice=None, item_hash="", item_id=None):
+    item_hash = item_hash or _hash_item(item_id)
+    if item_hash:
+        return f"item:{item_hash}"
+    if indice is not None:
+        return f"indice:{int(indice)}"
+    return ""
+
+
+def validar_nomes_bancos(bruta):
+    """Valida/normaliza o mapa de nomes. ValueError se ruim."""
+    if bruta is None:
+        return {}
+    if not isinstance(bruta, dict):
+        raise ValueError("nomes de bancos inválidos")
+    conexoes = bruta.get("conexoes", bruta)
+    if not isinstance(conexoes, dict) or len(conexoes) > 50:
+        raise ValueError("nomes de bancos inválidos")
+    resultado = {}
+    for chave, entrada in conexoes.items():
+        if not isinstance(entrada, dict):
+            continue
+        nome = _texto_seguro(entrada.get("nome"), 60)
+        if not nome or _eh_nome_agregador(nome):
+            continue
+        chave_limpa = _texto_seguro(chave, 80).lower()
+        if not re.fullmatch(r"(item:[0-9a-f]{16}|indice:\d{1,2})",
+                            chave_limpa):
+            continue
+        rotulos = entrada.get("rotulos") or []
+        antigos = entrada.get("nomes_antigos") or []
+        resultado[chave_limpa] = {
+            "nome": nome,
+            "nome_original": _texto_seguro(
+                entrada.get("nome_original"), 60),
+            "indice": entrada.get("indice"),
+            "rotulos": [_texto_seguro(r, 80) for r in rotulos
+                        if _texto_seguro(r, 80)][:20],
+            # Nomes com que registros antigos foram gravados
+            # (agregador, genérico, instituição anterior), para
+            # a exibição casar sem ressincronizar.
+            "nomes_antigos": [
+                _texto_seguro(a, 60) for a in antigos
+                if _texto_seguro(a, 60)][:10],
+        }
+    return resultado
+
+
+def carregar_nomes_bancos(forcar=False):
+    """Retorna (mapa chave->entrada, origem). Nunca derruba a tela."""
+    if _NOMES_BANCOS_CACHE["dados"] is not None and not forcar:
+        return (_NOMES_BANCOS_CACHE["dados"],
+                _NOMES_BANCOS_CACHE["origem"])
+    dados, origem = None, "local"
+    if USA_SUPABASE:
+        try:
+            linhas = _supabase_request(
+                "GET", "configuracao?select=valor"
+                       "&chave=eq.nomes_bancos&limit=1")
+            if linhas:
+                dados = validar_nomes_bancos(
+                    json.loads(linhas[0]["valor"]))
+                origem = "supabase"
+        except Exception:
+            dados = None
+    if dados is None:
+        try:
+            conn = conectar()
+            linha = conn.execute(
+                "SELECT valor FROM meta"
+                " WHERE chave = 'nomes_bancos'").fetchone()
+            conn.close()
+            if linha:
+                dados = validar_nomes_bancos(json.loads(linha[0]))
+                origem = ("local-fallback" if USA_SUPABASE
+                          else "local")
+        except (sqlite3.Error, ValueError, TypeError):
+            dados = None
+    if dados is None:
+        dados = {}
+        origem = "local-fallback" if USA_SUPABASE else "local"
+    _NOMES_BANCOS_CACHE.update(dados=dados, origem=origem)
+    return dados, origem
+
+
+def _gravar_nomes_bancos(dados):
+    texto = json.dumps({"versao": 1, "conexoes": dados},
+                       ensure_ascii=False)
+    onde = "local"
+    if USA_SUPABASE:
+        try:
+            _supabase_request(
+                "POST", "configuracao",
+                {"chave": "nomes_bancos", "valor": texto},
+                prefer="resolution=merge-duplicates,return=minimal")
+            onde = "supabase"
+        except Exception:
+            onde = "local-fallback"
+    conn = conectar()
+    conn.execute(
+        "INSERT INTO meta (chave, valor) VALUES ('nomes_bancos', ?)"
+        " ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
+        (texto,))
+    conn.commit()
+    conn.close()
+    _NOMES_BANCOS_CACHE.update(dados=dados, origem=onde)
+    return onde
+
+
+def nome_personalizado_banco(indice=None, item_hash="",
+                             item_id=None):
+    """Nome que o dono deu à conexão, ou "" se não renomeou."""
+    dados, _origem = carregar_nomes_bancos()
+    for chave in (_chave_conexao(item_hash=item_hash,
+                                 item_id=item_id),
+                  _chave_conexao(indice=indice)):
+        if chave and chave in dados:
+            return dados[chave]["nome"]
+    return ""
+
+
+def _nome_exibicao_banco(banco):
+    """Nome da conexão para a tela: personalizado vence; agregador
+    vira "Banco conectado N" até o dono renomear."""
+    personalizado = nome_personalizado_banco(
+        indice=banco.get("indice"),
+        item_hash=banco.get("item_hash") or "")
+    if personalizado:
+        return personalizado
+    nome = _texto_seguro(banco.get("banco"), 60)
+    if nome and not _eh_nome_agregador(nome):
+        return nome
+    indice = banco.get("indice")
+    return (f"Banco conectado {int(indice) + 1}"
+            if indice is not None else "Banco conectado")
+
+
+def _aplicar_nomes_bancos_saldos(registro):
+    for banco in registro.get("bancos") or []:
+        if not isinstance(banco, dict):
+            continue
+        if not banco.get("banco_original"):
+            banco["banco_original"] = banco.get("banco") or ""
+        banco["banco"] = _nome_exibicao_banco(banco)
+    return registro
+
+
+def _eh_nome_generico_banco(nome):
+    """True para "Banco conectado"/"Banco conectado N"."""
+    return bool(re.fullmatch(
+        r"Banco conectado( \d+)?", str(nome or "").strip()))
+
+
+_TIPOS_CONTA_ROTULO = {
+    "CHECKING_ACCOUNT": "conta corrente",
+    "SAVINGS_ACCOUNT": "poupança",
+    "CREDIT_CARD": "cartão de crédito",
+    "PAYMENT_ACCOUNT": "conta de pagamento",
+    "INVESTMENT": "investimento",
+    "BANK": "conta bancária",
+    "CREDIT": "cartão de crédito",
+}
+
+
+def _descricao_tipo_conta(tipo_conta):
+    """Tipo da conta em português simples, para a tela dizer de
+    onde o valor veio."""
+    tipo = str(tipo_conta or "").upper()
+    if "CREDIT" in tipo:
+        return "cartão de crédito"
+    if "INVESTMENT" in tipo or "INVESTIMENTO" in tipo:
+        return "investimento"
+    if "SAVINGS" in tipo or "POUPAN" in tipo:
+        return "poupança"
+    if "CHECKING" in tipo or "CORRENTE" in tipo:
+        return "conta corrente"
+    if "PAYMENT" in tipo or "PAGAMENTO" in tipo:
+        return "conta de pagamento"
+    if "BANK" in tipo:
+        return "conta bancária"
+    return "tipo não informado pela conexão"
+
+
+def _rotulo_tipo_conta(tipo_conta):
+    """Tipo da conta em português, ou "" se desconhecido."""
+    partes = [p for p in str(tipo_conta or "").upper().split("/")
+              if p]
+    for parte in reversed(partes):
+        if parte in _TIPOS_CONTA_ROTULO:
+            return _TIPOS_CONTA_ROTULO[parte]
+    return ""
+
+
+def _pista_contas_banco(banco):
+    """Pista identificável das contas de uma conexão, sem valor.
+
+    Rótulo mascarado (no máximo últimos 4 dígitos) + tipo da
+    conta, para o dono saber qual conexão é qual enquanto o
+    banco ainda não tem nome. Nunca inclui saldo.
+    """
+    pistas = []
+    for item in (banco or {}).get("saldos") or []:
+        rotulo, _saldo, _hash, tipo_conta, _l, _ld, _ex = _item_saldo(item)
+        tipo = _rotulo_tipo_conta(tipo_conta)
+        pista = mascarar_documentos(rotulo)
+        if tipo and tipo.lower() not in pista.lower():
+            pista += f" ({tipo})"
+        if pista and pista not in pistas:
+            pistas.append(pista)
+    if not pistas:
+        return ""
+    texto = "; ".join(pistas[:3])
+    if len(pistas) > 3:
+        texto += f"; +{len(pistas) - 3} conta(s)"
+    return texto
+
+
+def opcoes_bancos_conhecidos(saldos=None):
+    """Opções de banco para seletores, com nome resolvido.
+
+    Cada opção: {"valor", "rotulo", "generico", "indice",
+    "pista"}. "valor" é o nome que se grava (personalizado do
+    dono vence, depois instituição da sincronização/COMPE);
+    "rotulo" é o que a tela mostra. Banco ainda genérico mostra
+    a pista das contas junto ("Banco conectado 1 · Conta
+    ····1111 (conta corrente)") para o dono identificar qual é
+    qual sem esperar sincronizar; nome real repetido em duas
+    conexões também ganha a pista para desambiguar.
+    """
+    if saldos is None:
+        saldos = carregar_saldos_bancos()
+    bancos = [b for b in (saldos or {}).get("bancos") or []
+              if isinstance(b, dict)]
+    nomes = [_nome_exibicao_banco(b) for b in bancos]
+    opcoes = []
+    for banco, nome in zip(bancos, nomes):
+        generico = _eh_nome_generico_banco(nome)
+        pista = _pista_contas_banco(banco)
+        rotulo = nome
+        if pista and (generico or nomes.count(nome) > 1):
+            rotulo = f"{nome} · {pista}"
+        opcoes.append({
+            "valor": nome, "rotulo": rotulo,
+            "generico": generico,
+            "indice": banco.get("indice"), "pista": pista,
+        })
+    return opcoes
+
+
+def bancos_sem_nome(saldos=None):
+    """Conexões ainda com nome genérico (para avisar/renomear)."""
+    return [o for o in opcoes_bancos_conhecidos(saldos)
+            if o["generico"]]
+
+
+def rotulos_filtro_bancos(nomes, lancamentos=None):
+    """nome gravado -> rótulo de exibição em seletores/filtros.
+
+    Nome resolvido da conexão quando existe; genérico ganha a
+    pista das contas (dos saldos ou, sem saldo, das contas dos
+    lançamentos daquele banco), sem valor.
+    """
+    rotulos = {}
+    for opcao in opcoes_bancos_conhecidos():
+        rotulos.setdefault(opcao["valor"], opcao["rotulo"])
+    for nome in nomes or []:
+        if nome in rotulos:
+            continue
+        rotulo = nome
+        if _eh_nome_generico_banco(nome) and lancamentos:
+            contas = []
+            for lanc in lancamentos:
+                conta = mascarar_documentos(
+                    str(lanc.get("conta") or ""))
+                if (lanc.get("banco") == nome and conta
+                        and conta not in contas):
+                    contas.append(conta)
+            if contas:
+                rotulo = f"{nome} · {'; '.join(contas[:3])}"
+        rotulos[nome] = rotulo
+    return rotulos
+
+
+def _nomes_antigos_da_conexao(banco):
+    """Nomes com que registros antigos podem ter sido gravados.
+
+    Nome original da API (ex.: o agregador), nome gravado na
+    última sincronização e o genérico numerado da posição
+    ("Banco conectado N"): quando a instituição aparece numa
+    sincronização nova ou o dono renomeia, registros gravados
+    com qualquer um deles passam a mostrar o nome resolvido.
+    """
+    nomes = {banco.get("banco_original") or "",
+             banco.get("banco") or ""}
+    indice = banco.get("indice")
+    if indice is not None:
+        nomes.add(f"Banco conectado {int(indice) + 1}")
+    # Nome personalizado guarda os nomes antigos da conexão.
+    try:
+        dados, _origem = carregar_nomes_bancos()
+        for chave in (_chave_conexao(
+                indice=indice,
+                item_hash=banco.get("item_hash") or ""),
+                _chave_conexao(indice=indice)):
+            entrada = dados.get(chave) or {}
+            nomes.add(entrada.get("nome_original") or "")
+            nomes.update(entrada.get("nomes_antigos") or [])
+    except Exception:
+        pass
+    return {n for n in nomes if n}
+
+
+def _mapa_nome_original_para_exibicao():
+    """nome antigo -> nome de exibição, só quando inequívoco.
+
+    Usado para lançamentos/reservas gravados com o nome antigo
+    (agregador, genérico numerado ou instituição antes de o dono
+    renomear). Se duas conexões compartilham o mesmo nome
+    antigo, o casamento é por conta, não por este mapa.
+    """
+    saldos = carregar_saldos_bancos()
+    por_original = {}
+    for banco in saldos["bancos"]:
+        for antigo in _nomes_antigos_da_conexao(banco):
+            por_original.setdefault(antigo, set()).add(
+                banco["banco"])
+    return {original: nomes.pop()
+            for original, nomes in por_original.items()
+            if len(nomes) == 1}
+
+
+def _mapa_conta_para_exibicao():
+    """(nome antigo, rótulo da conta) -> nome de exibição.
+
+    A chave ("", rótulo) só entra quando o rótulo é de uma única
+    conexão: rótulo repetido em bancos diferentes não casa no
+    escuro.
+    """
+    saldos = carregar_saldos_bancos()
+    candidatos = {}
+    for banco in saldos["bancos"]:
+        for item in banco.get("saldos") or []:
+            rotulo, _saldo, _hash, _tipo, _l, _ld, _ex = _item_saldo(item)
+            for antigo in _nomes_antigos_da_conexao(banco):
+                candidatos.setdefault((antigo, rotulo), set()).add(
+                    banco["banco"])
+            candidatos.setdefault(("", rotulo), set()).add(
+                banco["banco"])
+    return {chave: nomes.pop()
+            for chave, nomes in candidatos.items()
+            if len(nomes) == 1}
+
+
+def aplicar_nomes_bancos_lancamentos(lancamentos):
+    """Exibição: lançamento gravado com nome antigo/agregador passa
+    a mostrar o nome da conexão (personalizado vence)."""
+    if not lancamentos:
+        return lancamentos
+    try:
+        por_conta = _mapa_conta_para_exibicao()
+        por_original = _mapa_nome_original_para_exibicao()
+    except Exception:
+        return lancamentos
+    if not por_conta and not por_original:
+        return lancamentos
+    for lanc in lancamentos:
+        banco = lanc.get("banco") or ""
+        if not banco:
+            continue
+        novo = (por_conta.get((banco, lanc.get("conta") or ""))
+                or por_original.get(banco))
+        if novo and novo != banco:
+            lanc["banco"] = novo
+        elif _eh_nome_agregador(banco):
+            # Sem casamento inequívoco, nunca mostrar o agregador.
+            lanc["banco"] = "Banco conectado"
+    return lancamentos
+
+
+def aplicar_nomes_bancos_reservas(reservas):
+    """Reserva gravada com nome antigo mostra o nome da conexão."""
+    if not reservas:
+        return reservas
+    try:
+        por_original = _mapa_nome_original_para_exibicao()
+    except Exception:
+        return reservas
+    for reserva in reservas:
+        banco = reserva.get("banco") or ""
+        if banco in por_original:
+            reserva["banco"] = por_original[banco]
+        elif _eh_nome_agregador(banco):
+            reserva["banco"] = "Banco conectado"
+    return reservas
+
+
+def aplicar_nomes_bancos_dividas(dividas):
+    """Dívida automática gravada com nome antigo/agregador mostra
+    o nome da conexão, casando pela conta."""
+    if not dividas:
+        return dividas
+    try:
+        por_conta = _mapa_conta_para_exibicao()
+        por_original = _mapa_nome_original_para_exibicao()
+    except Exception:
+        return dividas
+    for divida in dividas:
+        if divida.get("origem") != "automatica":
+            continue
+        banco = divida.get("banco") or ""
+        novo = (por_conta.get((banco, divida.get("conta") or ""))
+                or por_original.get(banco))
+        if not novo and _eh_nome_agregador(banco):
+            novo = "Banco conectado"
+        if novo and novo != banco:
+            divida["banco"] = novo
+            credor = str(divida.get("credor") or "")
+            if banco and credor.startswith(banco):
+                divida["credor"] = (novo + credor[len(banco):])[:80]
+    return dividas
+
+
+def renomear_banco(indice, novo_nome):
+    """Renomeia a conexão (índice na lista de bancos) sem
+    ressincronizar: persiste o nome, atualiza lançamentos e
+    reservas gravados com o nome antigo e reflete nas dívidas
+    automáticas sem duplicar. Retorna onde gravou."""
+    novo_nome = _texto_seguro(novo_nome, 60)
+    if not novo_nome:
+        raise ValueError("Informe o nome do banco.")
+    if _eh_nome_agregador(novo_nome):
+        raise ValueError(
+            "Esse é o nome do agregador, não do banco. "
+            "Use o nome da instituição.")
+    saldos = carregar_saldos_bancos()
+    alvo = next((b for b in saldos["bancos"]
+                 if b.get("indice") == indice), None) or {}
+    original = alvo.get("banco_original") or alvo.get("banco") or ""
+    rotulos = [_item_saldo(item)[0]
+               for item in alvo.get("saldos") or []]
+    dados, _origem = carregar_nomes_bancos()
+    dados = dict(dados)
+    chave = _chave_conexao(indice=indice,
+                           item_hash=alvo.get("item_hash") or "")
+    dados[chave] = {
+        "nome": novo_nome, "nome_original": original,
+        "indice": indice, "rotulos": rotulos,
+        "nomes_antigos": sorted(
+            _nomes_antigos_da_conexao(alvo) - {novo_nome})}
+    # Espelha pelo índice para conexões antigas sem item_hash.
+    dados[_chave_conexao(indice=indice)] = dados[chave]
+    dados = validar_nomes_bancos({"conexoes": dados})
+    onde = _gravar_nomes_bancos(dados)
+    # Migra registros gravados com qualquer nome antigo da
+    # conexão: original da API, nome exibido até agora
+    # (instituição ou genérico numerado).
+    for antigo in _nomes_antigos_da_conexao(alvo):
+        if antigo != novo_nome:
+            _atualizar_nome_banco_registros(
+                antigo, novo_nome, rotulos, saldos)
+    sincronizar_dividas_automaticas()
+    registrar_auditoria("banco_renomeado", "")
+    return onde
+
+
+def _atualizar_nome_banco_registros(original, novo_nome, rotulos,
+                                    saldos):
+    """Migra o nome gravado em lançamentos e reservas.
+
+    Lançamento casa por (nome antigo + conta da conexão), para não
+    misturar conexões que compartilhavam o nome do agregador.
+    Reserva guarda só o nome: migra apenas se o nome antigo era
+    de uma única conexão.
+    """
+    if not original or original == novo_nome:
+        return
+    rotulos_set = set(rotulos)
+    if USA_SUPABASE:
+        try:
+            linhas = _supabase_listar_paginado(
+                "lancamentos?select=id,banco,conta&order=id"
+                "&banco=eq." + urllib.parse.quote(
+                    original, safe=""),
+                LISTAGEM_MAXIMA, "lançamentos")
+            for linha in linhas:
+                if (linha.get("conta") or "") in rotulos_set:
+                    _supabase_request(
+                        "PATCH",
+                        f"lancamentos?id=eq.{int(linha['id'])}",
+                        {"banco": novo_nome})
+        except Exception:
+            pass  # exibição já corrige pelo mapa de nomes
+    conn = conectar()
+    for rotulo in rotulos_set:
+        conn.execute(
+            "UPDATE lancamentos SET banco = ?"
+            " WHERE banco = ? AND conta = ?",
+            (novo_nome, original, rotulo))
+    conn.commit()
+    conn.close()
+    mesmas = [b for b in saldos["bancos"]
+              if (b.get("banco_original") or "") == original]
+    if len(mesmas) == 1:
+        if USA_SUPABASE:
+            try:
+                _supabase_request(
+                    "PATCH", "reservas?banco=eq."
+                    + urllib.parse.quote(original, safe=""),
+                    {"banco": novo_nome})
+            except Exception:
+                pass
+        conn = conectar()
+        conn.execute("UPDATE reservas SET banco = ? WHERE banco = ?",
+                     (novo_nome, original))
+        conn.commit()
+        conn.close()
+
+
+# ---- Classificação de contas sincronizadas ----
+# Nem todo "saldo" que a API devolve é dinheiro do dono: fatura com
+# limite garantido, dinheiro de terceiro e conta de garantia também
+# aparecem como saldo. O dono marca cada conta na seção Banco; só
+# "disponivel" entra no saldo livre. A marcação persiste na tabela
+# "configuracao" do Supabase (chave classificacao_contas) com cópia
+# local em meta; sem a tabela, degrada para local com aviso.
+# Identificador: banco + rótulo mascarado (no máximo últimos 4
+# dígitos) e, quando a sincronização traz, hash curto do id da
+# conta. Número completo nunca é guardado.
+
+_CLASSIFICACAO_CACHE = {"dados": None, "origem": None}
+
+
+def chave_conta(banco, rotulo):
+    """Chave estável e mascarada de uma conta sincronizada."""
+    return (f"{_texto_seguro(banco, 60).lower()}|"
+            f"{_texto_seguro(rotulo, 80).lower()}")
+
+
+def validar_classificacao_contas(bruta):
+    """Valida/normaliza o mapa de classificação. ValueError se ruim."""
+    if bruta is None:
+        return {}
+    if not isinstance(bruta, dict):
+        raise ValueError("classificação inválida")
+    contas = bruta.get("contas", bruta)
+    if not isinstance(contas, dict) or len(contas) > 100:
+        raise ValueError("classificação inválida")
+    resultado = {}
+    for chave, entrada in contas.items():
+        if not isinstance(entrada, dict):
+            continue
+        classe = entrada.get("classe")
+        if classe not in CLASSES_CONTA:
+            continue
+        motivo = _texto_seguro(entrada.get("motivo"), 60)
+        if classe == "nao_livre" and motivo not in MOTIVOS_NAO_LIVRE:
+            motivo = "Outro"
+        if classe != "nao_livre":
+            motivo = ""
+        conta_hash = _texto_seguro(entrada.get("hash"), 32)
+        if not re.fullmatch(r"[0-9a-f]{0,32}", conta_hash):
+            conta_hash = ""
+        chave_limpa = _texto_seguro(chave, 160).lower()
+        if not chave_limpa:
+            continue
+        resultado[chave_limpa] = {
+            "classe": classe, "motivo": motivo,
+            "banco": _texto_seguro(entrada.get("banco"), 60),
+            "rotulo": mascarar_documentos(
+                _texto_seguro(entrada.get("rotulo"), 80)),
+            "hash": conta_hash,
+            # Conta "não é saldo livre" aparece em Dívidas como
+            # fatura, salvo se o dono desmarcar a exibição.
+            "em_dividas": bool(entrada.get("em_dividas", True)),
+        }
+    return resultado
+
+
+def carregar_classificacao_contas(forcar=False):
+    """Retorna (mapa chave->entrada, origem). Nunca derruba a tela."""
+    if _CLASSIFICACAO_CACHE["dados"] is not None and not forcar:
+        return (_CLASSIFICACAO_CACHE["dados"],
+                _CLASSIFICACAO_CACHE["origem"])
+    dados, origem = None, "local"
+    if USA_SUPABASE:
+        try:
+            linhas = _supabase_request(
+                "GET", "configuracao?select=valor"
+                       "&chave=eq.classificacao_contas&limit=1")
+            if linhas:
+                dados = validar_classificacao_contas(
+                    json.loads(linhas[0]["valor"]))
+                origem = "supabase"
+        except Exception:
+            dados = None  # tabela ausente/erro: cai para local
+    if dados is None:
+        try:
+            conn = conectar()
+            linha = conn.execute(
+                "SELECT valor FROM meta"
+                " WHERE chave = 'classificacao_contas'").fetchone()
+            conn.close()
+            if linha:
+                dados = validar_classificacao_contas(
+                    json.loads(linha[0]))
+                origem = ("local-fallback" if USA_SUPABASE
+                          else "local")
+        except (sqlite3.Error, ValueError, TypeError):
+            dados = None
+    if dados is None:
+        dados = {}
+        origem = "local-fallback" if USA_SUPABASE else "local"
+    _CLASSIFICACAO_CACHE.update(dados=dados, origem=origem)
+    return dados, origem
+
+
+def salvar_classificacao_conta(banco, rotulo, classe, motivo="",
+                               conta_hash="", em_dividas=True):
+    """Marca uma conta e persiste. Retorna onde gravou.
+
+    A marcação do dono é sempre guardada, inclusive "disponivel":
+    para conta de cartão/investimento o padrão automático é fora
+    do disponível, então o "disponível" explícito precisa
+    sobreviver à próxima sincronização.
+    """
+    if classe not in CLASSES_CONTA:
+        raise ValueError("classe inválida")
+    dados, _origem = carregar_classificacao_contas()
+    dados = dict(dados)
+    chave = chave_conta(banco, rotulo)
+    if True:
+        dados[chave] = {
+            "classe": classe,
+            "motivo": motivo if classe == "nao_livre" else "",
+            "banco": _texto_seguro(banco, 60),
+            "rotulo": mascarar_documentos(_texto_seguro(rotulo, 80)),
+            "hash": conta_hash if re.fullmatch(
+                r"[0-9a-f]{0,32}", conta_hash or "") else "",
+            "em_dividas": bool(em_dividas),
+        }
+    dados = validar_classificacao_contas({"contas": dados})
+    texto = json.dumps({"versao": 1, "contas": dados},
+                       ensure_ascii=False)
+    onde = "local"
+    if USA_SUPABASE:
+        try:
+            _supabase_request(
+                "POST", "configuracao",
+                {"chave": "classificacao_contas", "valor": texto},
+                prefer="resolution=merge-duplicates,return=minimal")
+            onde = "supabase"
+        except Exception:
+            onde = "local-fallback"
+    conn = conectar()
+    conn.execute(
+        "INSERT INTO meta (chave, valor)"
+        " VALUES ('classificacao_contas', ?)"
+        " ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
+        (texto,))
+    conn.commit()
+    conn.close()
+    _CLASSIFICACAO_CACHE.update(dados=dados, origem=onde)
+    registrar_auditoria("classificacao_conta", classe)
+    return onde
+
+
+def _padrao_classe_por_tipo(tipo_conta):
+    """Classe padrão sem marcação do dono, pelo tipo da conta.
+
+    Cartão de crédito: fora do disponível (saldo de cartão é
+    fatura ou limite, nunca dinheiro guardado). Investimento e
+    tipo desconhecido/ambíguo: fora até o dono classificar, para
+    não somar silenciosamente valor que pode ser limite,
+    garantia ou cofrinho. Conta corrente/poupança: disponível.
+    Retorna (classe, motivo, em_dividas).
+    """
+    tipo = str(tipo_conta or "").upper()
+    if "CREDIT" in tipo:
+        return "nao_livre", "Fatura / limite garantido", True
+    if "INVESTMENT" in tipo or "INVESTIMENTO" in tipo:
+        return "nao_livre", "Outro", False
+    if any(t in tipo for t in ("BANK", "CHECKING", "SAVINGS",
+                               "CORRENTE", "POUPANCA", "POUPANÇA",
+                               "PAYMENT", "PAGAMENTO")):
+        return "disponivel", "", True
+    if not tipo:
+        # Saldo antigo sem tipo: mantém o comportamento anterior
+        # para não esconder dinheiro real já sincronizado.
+        return "disponivel", "", True
+    return "nao_livre", "Outro", False
+
+
+def classificacao_da_conta(classificacoes, banco, rotulo,
+                           conta_hash="", banco_original="",
+                           tipo_conta="", eh_cartao=False):
+    """Entrada da conta ou o padrão pelo tipo (sem marcação).
+
+    Casa pelo nome de exibição, pelo nome original da API (antes
+    de renomear) e pelo hash da conta, nessa ordem. Sem marcação
+    do dono, o padrão vem do tipo: cartão/investimento/ambíguo
+    ficam fora do disponível até ele classificar.
+    """
+    entrada = (classificacoes or {}).get(chave_conta(banco, rotulo))
+    if entrada is None and banco_original:
+        entrada = (classificacoes or {}).get(
+            chave_conta(banco_original, rotulo))
+    if entrada is None and conta_hash:
+        for candidata in (classificacoes or {}).values():
+            if candidata.get("hash") == conta_hash:
+                entrada = candidata
+                break
+    if entrada is None:
+        if eh_cartao:
+            # Cartão mesmo com tipo de conta de pagamento:
+            # fora do disponível, fatura em Dívidas.
+            classe, motivo, em_dividas = (
+                "nao_livre", "Fatura / limite garantido", True)
+        else:
+            classe, motivo, em_dividas = _padrao_classe_por_tipo(
+                tipo_conta)
+        return {"classe": classe, "motivo": motivo,
+                "banco": banco, "rotulo": rotulo,
+                "hash": conta_hash or "", "em_dividas": em_dividas,
+                "padrao_por_tipo": classe != "disponivel"}
+    return dict(entrada, padrao_por_tipo=False)
+
+
+def resumo_saldos_bancos(saldos, classificacoes=None):
+    """Separa saldo disponível do que ficou fora (função pura).
+
+    Só "disponivel" e "cheque_especial" somam em disponivel_total,
+    base do saldo livre: cheque especial continua visível e o saldo
+    real dele (negativo, quando usado) reduz o disponível, mas
+    nunca vira dívida. "nao_livre" e "ignorar" aparecem em
+    fora_lista com classe/motivo, sem sumir da tela.
+    """
+    if classificacoes is None:
+        classificacoes, _origem = carregar_classificacao_contas()
+    disponivel_total = 0.0
+    fora_total = 0.0
+    fora_lista = []
+    por_banco = []
+    for banco in (saldos or {}).get("bancos") or []:
+        nome_banco = _nome_exibicao_banco(banco)
+        nome_original = banco.get("banco_original") or (
+            banco.get("banco") or "")
+        contas = []
+        disp_banco = 0.0
+        fora_banco = 0.0
+        for item in banco.get("saldos") or []:
+            (rotulo, saldo, conta_hash, tipo_conta,
+             limite, limite_disp, extras) = _item_saldo(item)
+            eh_cartao = _eh_conta_cartao(
+                tipo_conta, rotulo, extras, limite)
+            entrada = classificacao_da_conta(
+                classificacoes, nome_banco, rotulo, conta_hash,
+                banco_original=nome_original,
+                tipo_conta=tipo_conta, eh_cartao=eh_cartao)
+            fatura_valor, fatura_fonte = (None, "")
+            if eh_cartao:
+                fatura_valor, fatura_fonte = fatura_do_cartao(
+                    saldo, limite, limite_disp, extras)
+            conta = {"banco": nome_banco,
+                     "banco_original": nome_original,
+                     "rotulo": rotulo,
+                     "saldo": saldo, "hash": conta_hash,
+                     "tipo_conta": tipo_conta,
+                     "limite": limite,
+                     "limite_disponivel": limite_disp,
+                     "extras": extras,
+                     "eh_cartao": eh_cartao,
+                     "fatura_valor": fatura_valor,
+                     "fatura_fonte": fatura_fonte,
+                     "vencimento_fatura": extras.get(
+                         "vencimento_fatura"),
+                     "pagamento_minimo": extras.get(
+                         "pagamento_minimo"),
+                     "fatura_api_status": extras.get(
+                         "fatura_api_status", ""),
+                     "classe": entrada["classe"],
+                     "motivo": entrada.get("motivo") or "",
+                     "padrao_por_tipo": bool(
+                         entrada.get("padrao_por_tipo")),
+                     "em_dividas": bool(entrada.get("em_dividas", True))}
+            contas.append(conta)
+            if entrada["classe"] in ("disponivel",
+                                     "cheque_especial"):
+                disponivel_total += saldo
+                disp_banco += saldo
+            else:
+                fora_total += saldo
+                fora_banco += saldo
+                fora_lista.append(conta)
+        por_banco.append({
+            "indice": banco.get("indice"), "banco": nome_banco,
+            "banco_original": nome_original,
+            "item_hash": banco.get("item_hash") or "",
+            "quando": banco.get("quando")
+            or (saldos or {}).get("quando"),
+            "contas": contas,
+            "disponivel": round(disp_banco, 2),
+            "fora": round(fora_banco, 2),
+            "saldo_total": round(disp_banco + fora_banco, 2),
+        })
+    return {
+        "tem_saldos": bool(por_banco),
+        "disponivel_total": round(disponivel_total, 2),
+        "fora_total": round(fora_total, 2),
+        "fora_lista": fora_lista,
+        "por_banco": por_banco,
+    }
+
+
+def saldo_disponivel_bancos(saldos=None):
+    """(disponível ou None sem sincronização, resumo completo)."""
+    saldos = saldos if saldos is not None else carregar_saldos_bancos()
+    resumo = resumo_saldos_bancos(saldos)
+    if not resumo["tem_saldos"]:
+        return None, resumo
+    return resumo["disponivel_total"], resumo
+
+
+# --------------------------------------------------------------------------
+# Dívidas negativadas (área privada)
+# --------------------------------------------------------------------------
+# Persistência: tabela "dividas" no Supabase quando configurado (SQL no
+# README, RLS ativado igual a lancamentos); sem Supabase ou sem a tabela,
+# fica no SQLite local. Valores 0 = "a confirmar", nunca inventados.
+
+def _dividas_locais(incluir_excluidas=False):
+    conn = conectar()
+    linhas = conn.execute(
+        "SELECT * FROM dividas ORDER BY (status = 'quitada'),"
+        " valor_atual DESC, credor").fetchall()
+    conn.close()
+    resultado = [dict(l) for l in linhas]
+    if not incluir_excluidas:
+        resultado = [d for d in resultado if not d.get("excluido_em")]
+    return resultado
+
+
+def listar_dividas(incluir_excluidas=False):
+    """Retorna (dívidas, origem). Origem "local-fallback" significa:
+    Supabase configurado mas tabela dividas ausente — a tela avisa em
+    destaque para os dados não ficarem divididos sem o dono perceber
+   . Erro de rede/servidor degrada para local com aviso,
+    sem derrubar a seção com exceção técnica.
+    """
+    if USA_SUPABASE:
+        try:
+            linhas = _supabase_listar_paginado(
+                "dividas?select=*&order=id",
+                LEITURA_MAXIMA_SECUNDARIA, "dívidas")
+            resultado = [dict(l) for l in linhas]
+            if not incluir_excluidas:
+                resultado = [d for d in resultado
+                             if not d.get("excluido_em")]
+            return aplicar_nomes_bancos_dividas(resultado), "supabase"
+        except Exception:
+            _avisar_dados(
+                "Não foi possível ler as dívidas do banco "
+                "permanente agora; mostrando a cópia local. "
+                "Confira a conexão e recarregue.")
+            return (aplicar_nomes_bancos_dividas(
+                        _dividas_locais(incluir_excluidas)),
+                    "local-fallback")
+    return (aplicar_nomes_bancos_dividas(
+                _dividas_locais(incluir_excluidas)), "local")
+
+
+def salvar_divida(registro, divida_id=None):
+    registro = validar_divida(**registro)
+    if (registro["origem"] == "manual"
+            and not registro["origem_chave"]
+            and not registro.get("banco")):
+        # Não manda colunas novas para um Supabase ainda sem o SQL
+        # de atualização: dívida manual continua como sempre foi.
+        for coluna in ("origem", "origem_chave", "banco", "conta",
+                       "tipo_automatica", "oculta", "atualizado_em"):
+            registro.pop(coluna, None)
+    if USA_SUPABASE:
+        try:
+            if divida_id:
+                _supabase_request("PATCH",
+                                  f"dividas?id=eq.{int(divida_id)}", registro)
+            else:
+                _supabase_request("POST", "dividas", registro)
+            return "supabase"
+        except urllib.error.HTTPError as erro:
+            if erro.code not in (400, 404):
+                raise
+            # Tabela dividas ainda não criada no Supabase: cai para
+            # local e devolve "local-fallback" para a tela avisar.
+    conn = conectar()
+    colunas = list(registro)
+    if divida_id:
+        conn.execute(
+            "UPDATE dividas SET " + ", ".join(f"{c} = ?" for c in colunas)
+            + " WHERE id = ?",
+            [registro[c] for c in colunas] + [int(divida_id)])
+    else:
+        conn.execute(
+            f"INSERT INTO dividas ({', '.join(colunas)}) VALUES"
+            f" ({', '.join('?' for _ in colunas)})",
+            [registro[c] for c in colunas])
+    conn.commit()
+    conn.close()
+    return "local-fallback" if USA_SUPABASE else "local"
+
+
+def excluir_divida(divida_id):
+    """Soft-delete (lixeira) igual aos lançamentos."""
+    quando = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if USA_SUPABASE:
+        try:
+            _supabase_request("PATCH", f"dividas?id=eq.{int(divida_id)}",
+                              {"excluido_em": quando})
+            registrar_auditoria("divida_excluida", "lixeira")
+            return
+        except urllib.error.HTTPError as erro:
+            if erro.code not in (400, 404):
+                raise
+            # Tabela ausente ou sem a coluna: tenta local; se a dívida
+            # só existe no Supabase sem coluna, exclusão definitiva.
+            try:
+                _supabase_request("DELETE",
+                                  f"dividas?id=eq.{int(divida_id)}")
+                registrar_auditoria("divida_excluida",
+                                    "definitivo-sem-coluna")
+                return
+            except urllib.error.HTTPError:
+                pass
+    conn = conectar()
+    conn.execute("UPDATE dividas SET excluido_em = ? WHERE id = ?",
+                 (quando, int(divida_id)))
+    conn.commit()
+    conn.close()
+    registrar_auditoria("divida_excluida", "lixeira")
+
+
+def restaurar_divida(divida_id):
+    if USA_SUPABASE:
+        try:
+            _supabase_request("PATCH", f"dividas?id=eq.{int(divida_id)}",
+                              {"excluido_em": None})
+            registrar_auditoria("divida_restaurada", "")
+            return
+        except urllib.error.HTTPError as erro:
+            if erro.code not in (400, 404):
+                raise
+    conn = conectar()
+    conn.execute("UPDATE dividas SET excluido_em = NULL WHERE id = ?",
+                 (int(divida_id),))
+    conn.commit()
+    conn.close()
+    registrar_auditoria("divida_restaurada", "")
+
+
+def resumo_dividas(dividas):
+    """Totais descritivos das dívidas (função pura, testável).
+
+    Total = manuais + automáticas ativas. Ocultas (dono escondeu)
+    e quitadas ficam fora do total; cheque especial nunca entra
+    aqui porque não gera dívida automática.
+    """
+    if not dividas:
+        st.info("Nenhuma dívida cadastrada. Saldo negativo e "
+                "fatura em aberto dos bancos conectados entram "
+                "aqui sozinhos na sincronização (cheque especial "
+                "não). Dívida de fora dos bancos, como uma "
+                "negativada, cadastre em “Cadastrar nova dívida "
+                "manual”, no fim desta seção.")
+    visiveis = [d for d in dividas if not int(d.get("oculta") or 0)]
+    abertas = [d for d in visiveis if d.get("status") != "quitada"]
+    total_atual = sum(float(d.get("valor_atual") or 0) for d in abertas)
+    total_manual = sum(float(d.get("valor_atual") or 0)
+                       for d in abertas
+                       if d.get("origem") != "automatica")
+    total_automatica = sum(float(d.get("valor_atual") or 0)
+                           for d in abertas
+                           if d.get("origem") == "automatica")
+    # Quebra que fecha com o total: cartão (fatura automática),
+    # saldo negativo (automática) e manual. Cheque especial
+    # nunca gera dívida, então não entra em nenhuma parcela.
+    total_cartao = sum(
+        float(d.get("valor_atual") or 0) for d in abertas
+        if d.get("origem") == "automatica"
+        and d.get("tipo_automatica") in ("fatura", "fatura_cartao"))
+    total_saldo_negativo = sum(
+        float(d.get("valor_atual") or 0) for d in abertas
+        if d.get("origem") == "automatica"
+        and d.get("tipo_automatica") == "saldo_negativo")
+    total_original = sum(float(d.get("valor_original") or 0)
+                         for d in visiveis)
+    quitadas = [d for d in visiveis if d.get("status") == "quitada"]
+    ocultas = len(dividas) - len(visiveis)
+    dividas = visiveis
+    # Progresso: parcelas pagas sobre o total de parcelas dos acordos;
+    # sem acordo, usa dívidas quitadas sobre o total de dívidas.
+    parc_total = sum(int(d.get("parcelas_total") or 0) for d in dividas)
+    parc_pagas = sum(int(d.get("parcelas_pagas") or 0) for d in dividas)
+    if parc_total > 0:
+        progresso = parc_pagas / parc_total
+        base = f"{parc_pagas} de {parc_total} parcelas dos acordos"
+    elif dividas:
+        progresso = len(quitadas) / len(dividas)
+        base = f"{len(quitadas)} de {len(dividas)} dívidas quitadas"
+    else:
+        progresso, base = 0.0, "nenhuma dívida cadastrada"
+    return {"total_atual": round(total_atual, 2),
+            "total_manual": round(total_manual, 2),
+            "total_automatica": round(total_automatica, 2),
+            "total_cartao": round(total_cartao, 2),
+            "total_saldo_negativo": round(total_saldo_negativo, 2),
+            "ocultas": ocultas,
+            "total_original": round(total_original, 2),
+            "abertas": len(abertas), "quitadas": len(quitadas),
+            "sem_valor": sum(1 for d in abertas
+                             if not float(d.get("valor_atual") or 0)),
+            "progresso": progresso, "progresso_base": base}
+
+
+# ---- Dívidas automáticas da sincronização ----
+# Saldo negativo e fatura em aberto viram item em Dívidas, atualizado
+# a cada sincronização sem duplicar (origem_chave = conta mascarada).
+# Cheque especial NUNCA vira dívida: nem marcado pelo dono na
+# classificação, nem detectado pelo tipo/subtipo do Pluggy.
+
+def _eh_cheque_especial(conta):
+    if conta.get("classe") == "cheque_especial":
+        return True
+    tipo = str(conta.get("tipo_conta") or "").upper()
+    rotulo = str(conta.get("rotulo") or "").lower()
+    return ("OVERDRAFT" in tipo or "CHEQUE_ESPECIAL" in tipo
+            or "cheque especial" in rotulo)
+
+
+def _eh_fatura(conta):
+    """Conta de cartão de crédito (tipo, creditData ou rótulo)."""
+    if conta.get("eh_cartao") is not None:
+        return bool(conta.get("eh_cartao"))
+    return _eh_conta_cartao(conta.get("tipo_conta"),
+                            conta.get("rotulo"),
+                            conta.get("extras"),
+                            conta.get("limite"))
+
+
+def _chave_divida_automatica(conta):
+    """Chave estável da dívida automática: hash da conta quando
+    existe (renomear o banco não muda a chave nem duplica);
+    sem hash, nome original + rótulo."""
+    if conta.get("hash"):
+        return f"conta:{conta['hash']}"
+    return chave_conta(
+        conta.get("banco_original") or conta["banco"],
+        conta["rotulo"])
+
+
+def divida_automatica_da_conta(conta, hoje=None):
+    """Registro de dívida automática da conta, ou None.
+
+    conta: item de resumo_saldos_bancos. Regras:
+    - cheque especial (marcado ou detectado): nunca;
+    - conta ignorada: nunca;
+    - cartão de crédito: toda fatura em aberto aparece, mesmo
+      se a conta foi marcada como saldo disponível por engano;
+      só sai se o dono desmarcou a exibição em Dívidas. Valor
+      vem de fatura_do_cartao (saldo do cartão ou limite usado);
+      limite sem fatura não vira dívida, fatura paga/zerada
+      encerra. Vencimento vem do creditData/fatura fechada;
+    - "não é saldo livre" fora de cartão: fatura pelo valor
+      absoluto, salvo exibição desmarcada;
+    - demais contas: saldo negativo vira dívida pelo absoluto.
+    """
+    hoje = hoje or date.today()
+    saldo = round(float(conta.get("saldo") or 0), 2)
+    if conta.get("classe") == "ignorar" or _eh_cheque_especial(conta):
+        return None
+    vencimento = None
+    if _eh_fatura(conta):
+        if conta.get("classe") == "nao_livre" and not conta.get(
+                "em_dividas", True):
+            return None
+        valor = conta.get("fatura_valor")
+        if valor is None and "fatura_valor" not in conta:
+            valor, _fonte = fatura_do_cartao(
+                saldo, conta.get("limite"),
+                conta.get("limite_disponivel"), conta.get("extras"))
+        if not valor or float(valor) <= 0:
+            return None
+        tipo_automatica, valor = "fatura_cartao", round(
+            float(valor), 2)
+        vencimento = (conta.get("vencimento_fatura")
+                      or (conta.get("extras") or {}).get(
+                          "vencimento_fatura"))
+    elif conta.get("classe") == "nao_livre":
+        if not conta.get("em_dividas", True) or saldo == 0:
+            return None
+        if conta.get("padrao_por_tipo"):
+            # Fora do disponível só por ambiguidade de tipo:
+            # não inventar dívida sem o dono classificar.
+            return None
+        tipo_automatica, valor = "fatura", abs(saldo)
+    elif saldo < 0:
+        tipo_automatica, valor = "saldo_negativo", abs(saldo)
+    else:
+        return None
+    return {
+        "credor": f"{conta['banco']} · {conta['rotulo']}"[:80],
+        "valor_original": valor,
+        "valor_atual": valor,
+        "data_negativacao": None,
+        "status": "em aberto",
+        "parcelas_total": 0, "parcelas_pagas": 0,
+        "valor_parcela": 0.0,
+        "vencimento": _data_iso_ou_none(vencimento),
+        "observacao": "",
+        "origem": "automatica",
+        "origem_chave": _chave_divida_automatica(conta),
+        "banco": conta["banco"], "conta": conta["rotulo"],
+        "tipo_automatica": tipo_automatica,
+        "oculta": 0,
+        "atualizado_em": hoje.isoformat(),
+    }
+
+
+def bancos_sem_fatura_api(saldos=None, classificacoes=None):
+    """Bancos conectados sem fatura de cartão lida da API.
+
+    Para a tela declarar por banco em vez de silêncio: banco sem
+    nenhuma conta de cartão na sincronização, cartão cuja
+    leitura de faturas falhou/não trouxe fatura, ou fatura com
+    pagamento mínimo mas sem total. Retorna lista de dicts
+    {banco, motivo} sem valores.
+    """
+    resumo = resumo_saldos_bancos(
+        saldos if saldos is not None else carregar_saldos_bancos(),
+        classificacoes)
+    resultado = []
+    for banco in resumo["por_banco"]:
+        cartoes = [c for c in banco["contas"] if c.get("eh_cartao")]
+        if not cartoes:
+            resultado.append({
+                "banco": banco["banco"],
+                "motivo": "nenhuma conta de cartão veio na "
+                          "sincronização deste banco"})
+            continue
+        for conta in cartoes:
+            if conta.get("classe") == "ignorar":
+                continue
+            status = conta.get("fatura_api_status") or ""
+            if status == "erro":
+                resultado.append({
+                    "banco": banco["banco"],
+                    "motivo": f"a leitura de faturas de "
+                              f"{conta['rotulo']} falhou na "
+                              "última sincronização"})
+            elif conta.get("fatura_fonte") == "fatura_sem_total":
+                resultado.append({
+                    "banco": banco["banco"],
+                    "motivo": f"{conta['rotulo']} tem pagamento "
+                              "mínimo, mas o total da fatura não "
+                              "veio da API"})
+            elif status == "sem_fatura" and not conta.get(
+                    "fatura_valor"):
+                resultado.append({
+                    "banco": banco["banco"],
+                    "motivo": f"nenhuma fatura fechada de "
+                              f"{conta['rotulo']} veio da API; se "
+                              "há fatura em aberto, ela só aparece "
+                              "pelo saldo do cartão"})
+    return resultado
+
+
+def sincronizar_dividas_automaticas(saldos=None, hoje=None):
+    """Cria/atualiza/quita dívidas automáticas a partir dos saldos.
+
+    Chamado após sincronizar os bancos e após mudar a classificação
+    de uma conta. Preserva observação e ocultação do dono; valor é
+    somente leitura (vem do banco). Retorna contagens.
+    """
+    hoje = hoje or date.today()
+    resumo = resumo_saldos_bancos(
+        saldos if saldos is not None else carregar_saldos_bancos())
+    existentes, _origem = listar_dividas(incluir_excluidas=True)
+    automaticas = [d for d in existentes
+                   if d.get("origem") == "automatica"]
+    por_chave = {d.get("origem_chave"): d for d in automaticas
+                 if d.get("origem_chave")}
+    contagens = {"criadas": 0, "atualizadas": 0, "quitadas": 0,
+                 "ignoradas": 0}
+    for banco in resumo["por_banco"]:
+        for conta in banco["contas"]:
+            chave = _chave_divida_automatica(conta)
+            atual = por_chave.get(chave)
+            if atual is None:
+                # Chaves antigas: nome de exibição ou original.
+                for antiga in (
+                        chave_conta(conta["banco"], conta["rotulo"]),
+                        chave_conta(
+                            conta.get("banco_original") or "",
+                            conta["rotulo"])):
+                    atual = por_chave.get(antiga)
+                    if atual is not None:
+                        break
+            if atual is None:
+                # Último casamento: mesma conta, banco antigo.
+                atual = next(
+                    (d for d in automaticas
+                     if (d.get("conta") or "") == conta["rotulo"]
+                     and (d.get("banco") or "") in (
+                         conta["banco"],
+                         conta.get("banco_original") or "")),
+                    None)
+            if atual is not None and atual.get("excluido_em"):
+                # Dono mandou para a lixeira: não recria por cima.
+                contagens["ignoradas"] += 1
+                continue
+            registro = divida_automatica_da_conta(conta, hoje)
+            if registro is None:
+                if atual is not None and atual.get("status") != "quitada":
+                    encerrada = dict(
+                        registro_base_automatica(atual, conta, hoje),
+                        status="quitada", valor_atual=0.0)
+                    salvar_divida(encerrada, atual["id"])
+                    contagens["quitadas"] += 1
+                continue
+            if atual is None:
+                salvar_divida(registro)
+                contagens["criadas"] += 1
+            else:
+                registro["valor_original"] = max(
+                    float(atual.get("valor_original") or 0),
+                    registro["valor_atual"])
+                registro["observacao"] = atual.get("observacao") or ""
+                # Ocultação do dono sobrevive à sincronização.
+                registro["oculta"] = int(atual.get("oculta") or 0)
+                salvar_divida(registro, atual["id"])
+                contagens["atualizadas"] += 1
+    # Conta que sumiu dos saldos (banco desconectado): a dívida
+    # automática dela não fica aberta para sempre.
+    chaves_presentes = {
+        _chave_divida_automatica(conta)
+        for banco in resumo["por_banco"] for conta in banco["contas"]}
+    for automatica in automaticas:
+        if (automatica.get("origem_chave")
+                and automatica["origem_chave"] not in chaves_presentes
+                and not automatica.get("excluido_em")
+                and automatica.get("status") != "quitada"):
+            encerrada = dict(
+                registro_base_automatica(
+                    automatica,
+                    {"banco": automatica.get("banco") or "",
+                     "rotulo": automatica.get("conta") or "",
+                     "saldo": 0.0, "hash": "", "classe": "ignorar",
+                     "motivo": "", "em_dividas": False,
+                     "tipo_conta": ""}, hoje),
+                status="quitada", valor_atual=0.0)
+            salvar_divida(encerrada, automatica["id"])
+            contagens["quitadas"] += 1
+    if any(contagens.values()):
+        registrar_auditoria(
+            "dividas_automaticas",
+            " ".join(f"{k}={v}" for k, v in contagens.items()))
+    return contagens
+
+
+def registro_base_automatica(atual, conta, hoje):
+    """Registro completo para encerrar uma automática existente."""
+    return {
+        "credor": f"{conta['banco']} · {conta['rotulo']}"[:80],
+        "valor_original": float(atual.get("valor_original") or 0),
+        "valor_atual": float(atual.get("valor_atual") or 0),
+        "data_negativacao": atual.get("data_negativacao"),
+        "status": atual.get("status") or "em aberto",
+        "parcelas_total": int(atual.get("parcelas_total") or 0),
+        "parcelas_pagas": int(atual.get("parcelas_pagas") or 0),
+        "valor_parcela": float(atual.get("valor_parcela") or 0),
+        "vencimento": atual.get("vencimento"),
+        "observacao": atual.get("observacao") or "",
+        "origem": "automatica",
+        "origem_chave": (_chave_divida_automatica(conta)
+                         if conta.get("hash")
+                         else atual.get("origem_chave")
+                         or _chave_divida_automatica(conta)),
+        "banco": conta["banco"],
+        "conta": atual.get("conta") or conta["rotulo"],
+        "tipo_automatica": atual.get("tipo_automatica") or "",
+        "oculta": int(atual.get("oculta") or 0),
+        "atualizado_em": hoje.isoformat(),
+    }
+
+
+def alterar_oculta_divida(divida, oculta):
+    """Oculta/mostra uma dívida automática sem mexer no valor."""
+    registro = registro_base_automatica(
+        divida,
+        {"banco": divida.get("banco") or "",
+         "rotulo": divida.get("conta") or ""},
+        date.today())
+    registro["oculta"] = 1 if oculta else 0
+    # Ocultar não é leitura nova do banco: mantém a data da leitura.
+    registro["atualizado_em"] = divida.get("atualizado_em")
+    salvar_divida(registro, divida["id"])
+
+
+def salvar_observacao_divida_automatica(divida, observacao):
+    """Observação do dono numa automática; valor continua do banco."""
+    registro = registro_base_automatica(
+        divida,
+        {"banco": divida.get("banco") or "",
+         "rotulo": divida.get("conta") or ""},
+        date.today())
+    registro["observacao"] = observacao
+    registro["atualizado_em"] = divida.get("atualizado_em")
+    salvar_divida(registro, divida["id"])
+
+
+# --------------------------------------------------------------------------
+# Análises de gastos e transferências (estatística descritiva)
+# --------------------------------------------------------------------------
+# Tudo aqui é cálculo sobre os lançamentos do próprio dono, com premissas
+# visíveis na tela. Sem recomendação automática: os números falam.
+
+def _normalizar_nome(texto):
+    texto = unicodedata.normalize("NFKD", str(texto or ""))
+    texto = "".join(c for c in texto if not unicodedata.combining(c))
+    texto = re.sub(r"[^A-Za-z0-9 ]+", " ", texto).upper()
+    return re.sub(r"\s+", " ", texto).strip()
+
+
+# Padrões comuns nas descrições que o banco devolve para Pix/TED/DOC.
+_PADROES_TRANSFERENCIA = [
+    (re.compile(r"pix\s+(?:enviado|transferido|pagamento)\s*(?:para|a)?\s*[:\-]?\s*(.+)",
+                re.IGNORECASE), "enviado"),
+    (re.compile(r"pix\s+recebido\s*(?:de)?\s*[:\-]?\s*(.+)",
+                re.IGNORECASE), "recebido"),
+    (re.compile(r"transfer[êe]ncia\s+(?:enviada|realizada)\s*(?:para)?\s*[:\-]?\s*(.+)",
+                re.IGNORECASE), "enviado"),
+    (re.compile(r"transfer[êe]ncia\s+recebida\s*(?:de)?\s*[:\-]?\s*(.+)",
+                re.IGNORECASE), "recebido"),
+    (re.compile(r"\b(?:ted|doc)\s+(?:enviada|enviado)\s*(?:para)?\s*[:\-]?\s*(.+)",
+                re.IGNORECASE), "enviado"),
+    (re.compile(r"\b(?:ted|doc)\s+(?:recebida|recebido)\s*(?:de)?\s*[:\-]?\s*(.+)",
+                re.IGNORECASE), "recebido"),
+]
+
+
+def extrair_contraparte(descricao):
+    """Extrai (nome, direção) de descrição de transferência, ou None.
+
+    Depende do texto que o banco devolve: sem nome na descrição, não há
+    como identificar a contraparte.
+    """
+    texto = str(descricao or "")
+    for padrao, direcao in _PADROES_TRANSFERENCIA:
+        achado = padrao.search(texto)
+        if achado:
+            nome = _normalizar_nome(achado.group(1))
+            # Corta ruído comum no fim (banco, agência, códigos viram
+            # espaços na normalização; nomes muito curtos são ruído).
+            if len(nome) >= 3:
+                return nome, direcao
+    return None
+
+
+def analisar_transferencias(lancamentos):
+    """Agrupa transferências por contraparte normalizada."""
+    grupos = {}
+    for lanc in sem_transferencias_internas(lancamentos):
+        extraido = extrair_contraparte(lanc.get("descricao"))
+        if not extraido:
+            continue
+        nome, direcao = extraido
+        grupo = grupos.setdefault(nome, {
+            "nome": nome.title(), "enviado": 0.0, "recebido": 0.0,
+            "quantidade": 0, "ultima_data": ""})
+        valor = float(lanc["valor"])
+        # A direção do texto manda; o tipo do lançamento confirma.
+        if direcao == "enviado":
+            grupo["enviado"] += valor
+        else:
+            grupo["recebido"] += valor
+        grupo["quantidade"] += 1
+        grupo["ultima_data"] = max(grupo["ultima_data"],
+                                   str(lanc["data"])[:10])
+    resultado = sorted(grupos.values(),
+                       key=lambda g: g["enviado"] + g["recebido"],
+                       reverse=True)
+    for grupo in resultado:
+        grupo["enviado"] = round(grupo["enviado"], 2)
+        grupo["recebido"] = round(grupo["recebido"], 2)
+        grupo["liquido"] = round(grupo["recebido"] - grupo["enviado"], 2)
+    return resultado
+
+
+# Transferência entre contas do próprio dono: saída num banco e
+# entrada em outro (ou outra conta) não é gasto nem renda. Regra
+# conservadora e visível: mesmo valor, datas a no máximo 3 dias, os
+# dois lados vindos de banco (origem conhecida), contas diferentes,
+# descrição dos dois lados indicando transferência/Pix/TED/DOC e, se
+# houver nome de contraparte nos dois, o mesmo nome. Fora disso, não
+# marca: é preferível deixar na análise a esconder gasto real. A
+# marcação pode ser desfeita na seção Banco/Lançamentos.
+_RE_TRANSFERENCIA = re.compile(
+    r"pix|transfer[êe]ncia|\bted\b|\bdoc\b", re.IGNORECASE)
+JANELA_TRANSFERENCIA_DIAS = 3
+
+
+def _eh_transferencia_interna(lanc):
+    return bool(int(lanc.get("transferencia_interna") or 0))
+
+
+def sem_transferencias_internas(lancamentos):
+    return [l for l in lancamentos if not _eh_transferencia_interna(l)]
+
+
+def detectar_transferencias_internas(lancamentos):
+    """Pares (saída, entrada) candidatos, função pura e testável."""
+    candidatos = [l for l in lancamentos
+                  if l.get("banco") and not _eh_transferencia_interna(l)
+                  and _RE_TRANSFERENCIA.search(str(l.get("descricao") or ""))
+                  and l["tipo"] in ("despesa", "receita")]
+    saidas = [l for l in candidatos if l["tipo"] == "despesa"]
+    entradas = [l for l in candidatos if l["tipo"] == "receita"]
+    pares = []
+    usadas = set()
+    for saida in sorted(saidas, key=lambda l: str(l["data"])):
+        melhor = None
+        for entrada in entradas:
+            if entrada["id"] in usadas:
+                continue
+            if round(float(entrada["valor"]), 2) != round(
+                    float(saida["valor"]), 2):
+                continue
+            # Contas diferentes: outro banco ou outra conta do mesmo.
+            if (saida.get("banco"), saida.get("conta")) == (
+                    entrada.get("banco"), entrada.get("conta")):
+                continue
+            try:
+                distancia = abs((date.fromisoformat(str(entrada["data"])[:10])
+                                 - date.fromisoformat(
+                                     str(saida["data"])[:10])).days)
+            except ValueError:
+                continue
+            if distancia > JANELA_TRANSFERENCIA_DIAS:
+                continue
+            nome_saida = extrair_contraparte(saida.get("descricao"))
+            nome_entrada = extrair_contraparte(entrada.get("descricao"))
+            if (nome_saida and nome_entrada
+                    and nome_saida[0] != nome_entrada[0]):
+                continue
+            if melhor is None or distancia < melhor[0]:
+                melhor = (distancia, entrada)
+        if melhor:
+            usadas.add(melhor[1]["id"])
+            pares.append((saida, melhor[1]))
+    return pares
+
+
+def aplicar_transferencias_internas(lancamentos=None):
+    """Detecta e marca os pares ainda não marcados. Retorna quantos."""
+    if lancamentos is None:
+        lancamentos = listar_lancamentos()
+    pares = detectar_transferencias_internas(lancamentos)
+    for saida, entrada in pares:
+        base = "|".join(sorted(str(l.get("origem_id") or l["id"])
+                               for l in (saida, entrada)))
+        grupo = "interna:" + hashlib.sha256(
+            base.encode("utf-8")).hexdigest()[:32]
+        marcar_transferencia_interna([saida["id"], entrada["id"]], grupo)
+    return len(pares)
+
+
+def analisar_gastos(lancamentos, ano, mes, hoje=None):
+    """Resumo descritivo dos gastos do mês (função pura, testável)."""
+    hoje = hoje or date.today()
+    despesas = [l for l in sem_transferencias_internas(lancamentos)
+                if l["tipo"] == "despesa"]
+    do_periodo = [l for l in despesas
+                  if str(l["data"])[:7] == f"{ano:04d}-{mes:02d}"]
+    total = round(sum(float(l["valor"]) for l in do_periodo), 2)
+
+    por_categoria = defaultdict(float)
+    por_descricao = defaultdict(float)
+    for lanc in do_periodo:
+        por_categoria[lanc["categoria"]] += float(lanc["valor"])
+        por_descricao[_normalizar_nome(lanc["descricao"]).title()
+                      or "Sem descrição"] += float(lanc["valor"])
+    categorias = sorted(
+        ({"nome": n, "valor": round(v, 2),
+          "percentual": (v / total if total else 0.0)}
+         for n, v in por_categoria.items()),
+        key=lambda c: c["valor"], reverse=True)
+    descricoes = sorted(
+        ({"nome": n, "valor": round(v, 2),
+          "percentual": (v / total if total else 0.0)}
+         for n, v in por_descricao.items()),
+        key=lambda c: c["valor"], reverse=True)[:10]
+    maiores = sorted(do_periodo, key=lambda l: float(l["valor"]),
+                     reverse=True)[:5]
+
+    # Evolução: mês atual e 5 anteriores.
+    evolucao = []
+    ano_i, mes_i = ano, mes
+    for _ in range(6):
+        prefixo = f"{ano_i:04d}-{mes_i:02d}"
+        valor_mes = round(sum(float(l["valor"]) for l in despesas
+                              if str(l["data"])[:7] == prefixo), 2)
+        evolucao.append({"ano": ano_i, "mes": mes_i,
+                         "rotulo": f"{MESES_PT[mes_i-1][:3]}/{str(ano_i)[2:]}",
+                         "valor": valor_mes})
+        mes_i -= 1
+        if mes_i == 0:
+            ano_i, mes_i = ano_i - 1, 12
+    evolucao.reverse()
+
+    # Comparação com a média dos até 3 meses anteriores com gasto.
+    anteriores = [e["valor"] for e in evolucao[:-1] if e["valor"] > 0][-3:]
+    media_anterior = (round(sum(anteriores) / len(anteriores), 2)
+                      if anteriores else None)
+    variacao = (round((total - media_anterior) / media_anterior, 4)
+                if media_anterior else None)
+
+    # Projeção pelo ritmo: só faz sentido no mês corrente.
+    projecao_ritmo = None
+    if (ano, mes) == (hoje.year, hoje.month) and hoje.day > 0:
+        dias_no_mes = calendar.monthrange(ano, mes)[1]
+        projecao_ritmo = round(total / hoje.day * dias_no_mes, 2)
+
+    # Maior categoria discricionária e economia hipotética de 10%/20%.
+    discricionaria = next((c for c in categorias
+                           if c["nome"] in CATEGORIAS_DISCRICIONARIAS), None)
+    economias = []
+    if discricionaria:
+        for percentual in (0.10, 0.20):
+            economias.append({
+                "categoria": discricionaria["nome"],
+                "percentual": percentual,
+                "valor_mes": round(discricionaria["valor"] * percentual, 2),
+                "valor_ano": round(discricionaria["valor"] * percentual * 12,
+                                   2)})
+    return {"total": total, "categorias": categorias,
+            "descricoes": descricoes, "maiores": maiores,
+            "evolucao": evolucao, "media_anterior": media_anterior,
+            "variacao": variacao, "projecao_ritmo": projecao_ritmo,
+            "economias": economias,
+            "quantidade": len(do_periodo)}
+
+
+# --------------------------------------------------------------------------
+# Análise histórica (funções puras, testáveis)
+# --------------------------------------------------------------------------
+# Período livre (mês/trimestre/ano/tudo/personalizado), evolução mês
+# a mês, comparação com o período anterior de mesmo tamanho, pessoas
+# de Pix/TED e recorrências detectadas. Tudo só sobre lançamentos
+# reais importados/lançados; transferência entre contas próprias fica
+# fora, como no resto da análise.
+
+def _data_lanc(lanc):
+    try:
+        return date.fromisoformat(str(lanc.get("data"))[:10])
+    except ValueError:
+        return None
+
+
+def cobertura_dados(lancamentos):
+    """Primeira e última data com lançamento (período coberto)."""
+    datas = [d for d in (_data_lanc(l) for l in lancamentos) if d]
+    if not datas:
+        return None
+    return min(datas), max(datas)
+
+
+def periodo_analise(opcao, ano, mes, lancamentos, hoje=None,
+                    personalizado=None):
+    """Resolve o seletor para (inicio, fim, rotulo). Fim inclusivo."""
+    hoje = hoje or date.today()
+    if opcao == "Mês":
+        inicio = date(ano, mes, 1)
+        fim = date(ano, mes, calendar.monthrange(ano, mes)[1])
+        return inicio, fim, f"{MESES_PT[mes-1]} de {ano}"
+    if opcao == "Trimestre":
+        mes_inicio = ((mes - 1) // 3) * 3 + 1
+        inicio = date(ano, mes_inicio, 1)
+        mes_fim = mes_inicio + 2
+        fim = date(ano, mes_fim, calendar.monthrange(ano, mes_fim)[1])
+        return inicio, fim, f"{(mes-1)//3+1}º trimestre de {ano}"
+    if opcao == "Ano":
+        return date(ano, 1, 1), date(ano, 12, 31), f"Ano de {ano}"
+    if opcao == "Tudo":
+        cobertura = cobertura_dados(lancamentos)
+        if not cobertura:
+            return hoje, hoje, "Sem dados"
+        return cobertura[0], cobertura[1], "Todo o histórico"
+    if opcao == "Personalizado" and personalizado:
+        inicio, fim = personalizado
+        if inicio > fim:
+            inicio, fim = fim, inicio
+        return (inicio, fim,
+                f"{inicio.strftime('%d/%m/%Y')} a "
+                f"{fim.strftime('%d/%m/%Y')}")
+    return periodo_analise("Mês", ano, mes, lancamentos, hoje)
+
+
+def no_periodo(lancamentos, inicio, fim):
+    resultado = []
+    for lanc in sem_transferencias_internas(lancamentos):
+        data = _data_lanc(lanc)
+        if data and inicio <= data <= fim:
+            resultado.append(lanc)
+    return resultado
+
+
+def _totais(lancamentos):
+    entradas = sum(float(l["valor"]) for l in lancamentos
+                   if l["tipo"] == "receita")
+    saidas = sum(float(l["valor"]) for l in lancamentos
+                 if l["tipo"] == "despesa")
+    investido = sum(float(l["valor"]) for l in lancamentos
+                    if l["tipo"] == "investimento")
+    return {"entradas": round(entradas, 2), "saidas": round(saidas, 2),
+            "investido": round(investido, 2),
+            "saldo": round(entradas - saidas, 2),
+            "quantidade": len(lancamentos)}
+
+
+def detectar_assinaturas(lancamentos, minimo_meses=2):
+    chave = ("assinaturas", _fingerprint_lancamentos(lancamentos),
+             minimo_meses)
+    return _memo(chave, lambda: _detectar_assinaturas_sem_memo(
+        lancamentos, minimo_meses))
+
+
+def gastos_pequenos_recorrentes(lancamentos, ano, mes, teto=50.0):
+    chave = ("pequenos", _fingerprint_lancamentos(lancamentos),
+             ano, mes, teto)
+    return _memo(chave, lambda: _gastos_pequenos_sem_memo(
+        lancamentos, ano, mes, teto))
+
+
+def resumo_semanal(lancamentos, hoje=None):
+    chave = ("semanal", _fingerprint_lancamentos(lancamentos),
+             str(hoje or date.today()))
+    return _memo(chave, lambda: _resumo_semanal_sem_memo(
+        lancamentos, hoje))
+
+
+def detectar_recorrencias(lancamentos, inicio, fim, minimo=3):
+    chave = ("recorrencias", _fingerprint_lancamentos(lancamentos),
+             str(inicio), str(fim), minimo)
+    return _memo(chave, lambda: _detectar_recorrencias_sem_memo(
+        lancamentos, inicio, fim, minimo))
+
+
+def analisar_historico(lancamentos, inicio, fim):
+    """Totais do período, evolução mês a mês, categorias, maiores
+    gastos e comparação com o período anterior de mesmo tamanho."""
+    do_periodo = no_periodo(lancamentos, inicio, fim)
+    totais = _totais(do_periodo)
+    dias = (fim - inicio).days + 1
+    anterior_fim = inicio - timedelta(days=1)
+    anterior_inicio = anterior_fim - timedelta(days=dias - 1)
+    anterior = _totais(no_periodo(lancamentos, anterior_inicio,
+                                  anterior_fim))
+    # Evolução: todos os meses do período (teto de 60 para gráfico).
+    evolucao = []
+    ano_i, mes_i = inicio.year, inicio.month
+    while (ano_i, mes_i) <= (fim.year, fim.month) \
+            and len(evolucao) < 60:
+        prefixo = f"{ano_i:04d}-{mes_i:02d}"
+        do_mes = [l for l in do_periodo
+                  if str(l["data"])[:7] == prefixo]
+        t = _totais(do_mes)
+        evolucao.append({
+            "ano": ano_i, "mes": mes_i,
+            "rotulo": f"{MESES_PT[mes_i-1][:3]}/{str(ano_i)[2:]}",
+            "entradas": t["entradas"], "saidas": t["saidas"],
+            "saldo": t["saldo"]})
+        mes_i += 1
+        if mes_i == 13:
+            ano_i, mes_i = ano_i + 1, 1
+    por_categoria = defaultdict(float)
+    qtd_categoria = defaultdict(int)
+    for lanc in do_periodo:
+        if lanc["tipo"] == "despesa":
+            por_categoria[lanc["categoria"]] += float(lanc["valor"])
+            qtd_categoria[lanc["categoria"]] += 1
+    total_saidas = totais["saidas"]
+    categorias = sorted(
+        ({"nome": n, "valor": round(v, 2),
+          "quantidade": qtd_categoria[n],
+          "percentual": (v / total_saidas if total_saidas else 0.0)}
+         for n, v in por_categoria.items()),
+        key=lambda c: c["valor"], reverse=True)
+    maiores = sorted((l for l in do_periodo if l["tipo"] == "despesa"),
+                     key=lambda l: float(l["valor"]), reverse=True)[:10]
+    variacao = {}
+    for chave in ("entradas", "saidas"):
+        base = anterior[chave]
+        variacao[chave] = (round((totais[chave] - base) / base, 4)
+                           if base else None)
+    return {"totais": totais, "anterior": anterior,
+            "anterior_inicio": anterior_inicio,
+            "anterior_fim": anterior_fim, "variacao": variacao,
+            "evolucao": evolucao, "categorias": categorias,
+            "maiores": maiores, "do_periodo": do_periodo}
+
+
+def pessoas_periodo(lancamentos, inicio, fim, busca=""):
+    """Ranking por pessoa (Pix/TED) no período: enviado, recebido,
+    líquido, quantidade e última data. Busca por nome sem acento."""
+    grupos = {}
+    for lanc in no_periodo(lancamentos, inicio, fim):
+        extraido = extrair_contraparte(lanc.get("descricao"))
+        if not extraido:
+            continue
+        nome, direcao = extraido
+        grupo = grupos.setdefault(nome, {
+            "nome": nome.title(), "chave": nome, "enviado": 0.0,
+            "recebido": 0.0, "quantidade": 0, "ultima_data": ""})
+        if direcao == "enviado":
+            grupo["enviado"] += float(lanc["valor"])
+        else:
+            grupo["recebido"] += float(lanc["valor"])
+        grupo["quantidade"] += 1
+        grupo["ultima_data"] = max(grupo["ultima_data"],
+                                   str(lanc["data"])[:10])
+    resultado = list(grupos.values())
+    if busca.strip():
+        termo = _sem_acento(busca)
+        resultado = [g for g in resultado
+                     if termo in _sem_acento(g["nome"])]
+    for grupo in resultado:
+        grupo["enviado"] = round(grupo["enviado"], 2)
+        grupo["recebido"] = round(grupo["recebido"], 2)
+        grupo["liquido"] = round(grupo["recebido"] - grupo["enviado"], 2)
+    return sorted(resultado,
+                  key=lambda g: g["enviado"] + g["recebido"],
+                  reverse=True)
+
+
+def _mediana(valores):
+    ordenados = sorted(valores)
+    meio = len(ordenados) // 2
+    if len(ordenados) % 2:
+        return ordenados[meio]
+    return (ordenados[meio - 1] + ordenados[meio]) / 2
+
+
+def detectar_recorrencias(lancamentos, inicio, fim, minimo=3):
+    """Repetições para a mesma pessoa ou mesma descrição no período.
+
+    Recorrência = pelo menos `minimo` ocorrências. Frequência pela
+    mediana dos intervalos; próxima esperada = última + mediana
+    (premissa declarada na tela, não é promessa)."""
+    grupos = {}
+    for lanc in no_periodo(lancamentos, inicio, fim):
+        if lanc["tipo"] not in ("despesa", "receita"):
+            continue
+        extraido = extrair_contraparte(lanc.get("descricao"))
+        if extraido:
+            chave = ("pessoa", extraido[0], extraido[1])
+            rotulo = extraido[0].title()
+            tipo_rotulo = ("Pix/transferência enviada"
+                           if extraido[1] == "enviado"
+                           else "Pix/transferência recebida")
+        else:
+            chave_desc = _normalizar_nome(
+                mascarar_documentos(lanc["descricao"]))
+            if not chave_desc:
+                continue
+            chave = ("descricao", chave_desc, lanc["tipo"])
+            rotulo = mascarar_documentos(lanc["descricao"])
+            tipo_rotulo = ("Assinatura/pagamento repetido"
+                           if lanc["tipo"] == "despesa"
+                           else "Recebimento repetido")
+        grupo = grupos.setdefault(chave, {
+            "chave": chave, "rotulo": rotulo, "tipo_rotulo": tipo_rotulo,
+            "categoria": lanc["categoria"], "itens": []})
+        grupo["itens"].append(lanc)
+    resultado = []
+    for grupo in grupos.values():
+        itens = sorted(grupo["itens"], key=lambda l: str(l["data"]))
+        if len(itens) < minimo:
+            continue
+        datas = [d for d in (_data_lanc(l) for l in itens) if d]
+        intervalos = [(b - a).days for a, b in zip(datas, datas[1:])
+                      if (b - a).days > 0]
+        if not intervalos:
+            continue
+        intervalo_mediano = _mediana(intervalos)
+        valores = [float(l["valor"]) for l in itens]
+        ultima = datas[-1]
+        if intervalo_mediano <= 2:
+            frequencia = "quase todo dia"
+        elif intervalo_mediano <= 9:
+            frequencia = "semanal"
+        elif intervalo_mediano <= 18:
+            frequencia = "quinzenal"
+        elif intervalo_mediano <= 45:
+            frequencia = "mensal"
+        elif intervalo_mediano <= 100:
+            frequencia = "trimestral"
+        else:
+            frequencia = f"a cada ~{round(intervalo_mediano)} dias"
+        resultado.append({
+            "chave": grupo["chave"], "rotulo": grupo["rotulo"],
+            "tipo_rotulo": grupo["tipo_rotulo"],
+            "categoria": grupo["categoria"],
+            "ocorrencias": len(itens),
+            "valor_tipico": round(_mediana(valores), 2),
+            "total": round(sum(valores), 2),
+            "ultima_data": ultima.isoformat(),
+            "intervalo_mediano_dias": intervalo_mediano,
+            "frequencia": frequencia,
+            "proxima_esperada": (ultima + timedelta(
+                days=round(intervalo_mediano))).isoformat(),
+            "ids": [l["id"] for l in itens],
+        })
+    return sorted(resultado, key=lambda r: r["total"], reverse=True)
+
+
+# ---- Destinos recorrentes em destaque (o que dá para economizar) ----
+# Ranking por impacto anual projetado, não só frequência: pessoa,
+# estabelecimento, assinatura ou descrição repetida. Essencial
+# versus cortável é marcação do dono (nunca presumido); parar ou
+# reduzir também, com acompanhamento posterior sem inventar
+# economia: compara a média mensal depois da marcação com a base
+# registrada quando ele marcou.
+
+CLASSES_DESTINO = {
+    "a_classificar": "A classificar",
+    "cortavel": "Consumo cortável",
+    "essencial": "Essencial",
+}
+METAS_DESTINO = {
+    "": "Sem meta",
+    "parar": "Quero parar",
+    "reduzir": "Quero reduzir",
+}
+_DESTINOS_CACHE = {"dados": None, "origem": None}
+# Pagamento de fatura não é destino de consumo: as compras do
+# cartão já contam nos destinos delas; contar a fatura junto
+# duplicaria o gasto na hora de decidir o que cortar.
+_RE_PAGAMENTO_FATURA = re.compile(
+    r"pagamento.*fatura|fatura.*cart[aã]o|pagto.*fatura",
+    re.IGNORECASE)
+_TOKENS_RUIDO_DESTINO = {
+    "PARCELA", "PARC", "COMPRA", "DEBITO", "CREDITO", "CARTAO",
+    "PIX", "ENVIADO", "TRANSFERENCIA", "PAGAMENTO", "PGTO",
+}
+
+
+def chave_destino(lanc):
+    """(chave, rótulo, tipo) do destino de uma despesa, ou None."""
+    if lanc.get("tipo") != "despesa":
+        return None
+    descricao = mascarar_documentos(str(lanc.get("descricao") or ""))
+    if _RE_PAGAMENTO_FATURA.search(descricao):
+        return None
+    extraido = extrair_contraparte(descricao)
+    if extraido and extraido[1] == "enviado":
+        return (f"pessoa:{extraido[0]}", extraido[0].title(),
+                "Pessoa (Pix/transferência)")
+    tokens = [t for t in _normalizar_nome(descricao).split()
+              if not t.isdigit() and t not in _TOKENS_RUIDO_DESTINO]
+    chave_desc = " ".join(tokens)
+    if len(chave_desc) < 3:
+        return None
+    categoria = str(lanc.get("categoria") or "")
+    tipo = ("Assinatura" if categoria == "Assinaturas"
+            else "Estabelecimento/descrição repetida")
+    return (f"descricao:{chave_desc}", descricao.strip()[:60], tipo)
+
+
+def validar_marcacoes_destinos(bruta):
+    """Valida/normaliza marcações de destinos. ValueError se ruim."""
+    if bruta is None:
+        return {}
+    if not isinstance(bruta, dict):
+        raise ValueError("marcações inválidas")
+    destinos = bruta.get("destinos", bruta)
+    if not isinstance(destinos, dict) or len(destinos) > 500:
+        raise ValueError("marcações inválidas")
+    resultado = {}
+    for chave, entrada in destinos.items():
+        if not isinstance(entrada, dict):
+            continue
+        chave_limpa = _texto_seguro(chave, 160)
+        if not chave_limpa:
+            continue
+        classe = entrada.get("classe")
+        if classe not in CLASSES_DESTINO:
+            classe = "a_classificar"
+        meta = entrada.get("meta") or ""
+        if meta not in METAS_DESTINO:
+            meta = ""
+        marcado_em = _data_iso_ou_none(entrada.get("marcado_em"))
+        resultado[chave_limpa] = {
+            "classe": classe, "meta": meta,
+            "marcado_em": marcado_em if meta else None,
+            "base_mensal": _valor_opcional(
+                entrada.get("base_mensal")),
+            "rotulo": mascarar_documentos(
+                _texto_seguro(entrada.get("rotulo"), 60)),
+        }
+    return resultado
+
+
+def carregar_marcacoes_destinos(forcar=False):
+    """Retorna (mapa chave->marcação, origem). Nunca derruba."""
+    if _DESTINOS_CACHE["dados"] is not None and not forcar:
+        return _DESTINOS_CACHE["dados"], _DESTINOS_CACHE["origem"]
+    dados, origem = None, "local"
+    if USA_SUPABASE:
+        try:
+            linhas = _supabase_request(
+                "GET", "configuracao?select=valor"
+                       "&chave=eq.destinos_recorrentes&limit=1")
+            if linhas:
+                dados = validar_marcacoes_destinos(
+                    json.loads(linhas[0]["valor"]))
+                origem = "supabase"
+        except Exception:
+            dados = None
+    if dados is None:
+        try:
+            conn = conectar()
+            linha = conn.execute(
+                "SELECT valor FROM meta"
+                " WHERE chave = 'destinos_recorrentes'").fetchone()
+            conn.close()
+            if linha:
+                dados = validar_marcacoes_destinos(
+                    json.loads(linha[0]))
+                origem = ("local-fallback" if USA_SUPABASE
+                          else "local")
+        except (sqlite3.Error, ValueError, TypeError):
+            dados = None
+    if dados is None:
+        dados = {}
+        origem = "local-fallback" if USA_SUPABASE else "local"
+    _DESTINOS_CACHE.update(dados=dados, origem=origem)
+    return dados, origem
+
+
+def salvar_marcacao_destino(chave, classe="a_classificar", meta="",
+                            rotulo="", base_mensal=0.0, hoje=None):
+    """Grava classe/meta de um destino. Retorna onde gravou.
+
+    A base mensal (média do destino quando a meta foi marcada)
+    só é registrada ao marcar parar/reduzir: é contra ela que o
+    acompanhamento compara depois, sem reescrever o passado.
+    """
+    hoje = hoje or date.today()
+    dados, _origem = carregar_marcacoes_destinos()
+    dados = dict(dados)
+    anterior = dados.get(chave) or {}
+    marcado_em = anterior.get("marcado_em")
+    base = float(anterior.get("base_mensal") or 0)
+    if meta and (not anterior.get("meta")
+                 or anterior.get("meta") != meta):
+        marcado_em = hoje.isoformat()
+        base = round(float(base_mensal or 0), 2)
+    if not meta:
+        marcado_em, base = None, 0.0
+    dados[chave] = {
+        "classe": classe if classe in CLASSES_DESTINO
+        else "a_classificar",
+        "meta": meta if meta in METAS_DESTINO else "",
+        "marcado_em": marcado_em, "base_mensal": base,
+        "rotulo": rotulo or anterior.get("rotulo") or "",
+    }
+    dados = validar_marcacoes_destinos({"destinos": dados})
+    texto = json.dumps({"versao": 1, "destinos": dados},
+                       ensure_ascii=False)
+    onde = "local"
+    if USA_SUPABASE:
+        try:
+            _supabase_request(
+                "POST", "configuracao",
+                {"chave": "destinos_recorrentes", "valor": texto},
+                prefer="resolution=merge-duplicates,return=minimal")
+            onde = "supabase"
+        except Exception:
+            onde = "local-fallback"
+    conn = conectar()
+    conn.execute(
+        "INSERT INTO meta (chave, valor)"
+        " VALUES ('destinos_recorrentes', ?)"
+        " ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor",
+        (texto,))
+    conn.commit()
+    conn.close()
+    _DESTINOS_CACHE.update(dados=dados, origem=onde)
+    registrar_auditoria("destino_recorrente",
+                        f"classe={classe} meta={meta or '-'}")
+    return onde
+
+
+def destinos_recorrentes(lancamentos, inicio, fim, marcacoes=None,
+                         hoje=None, minimo=3):
+    """Ranking de destinos recorrentes por impacto anual.
+
+    Anualização com premissa visível: total do período vezes
+    365,25 dividido pelos dias do período (ritmo constante).
+    Tendência compara as duas metades do período, normalizadas
+    por dia. Economia de parar/metade/cortar é fração do
+    anualizado, com a conta nos campos.
+    """
+    hoje = hoje or date.today()
+    marcacoes = marcacoes or {}
+    dias = max((fim - inicio).days + 1, 1)
+    meio = inicio + timedelta(days=dias // 2)
+    grupos = {}
+    for lanc in sem_transferencias_internas(lancamentos):
+        data_lanc = _data_lanc(lanc)
+        if not data_lanc or not (inicio <= data_lanc <= fim):
+            continue
+        destino = chave_destino(lanc)
+        if destino is None:
+            continue
+        chave, rotulo, tipo = destino
+        grupo = grupos.setdefault(chave, {
+            "chave": chave, "rotulo": rotulo, "tipo": tipo,
+            "categoria": str(lanc.get("categoria") or ""),
+            "itens": []})
+        grupo["itens"].append(lanc)
+    resultado = []
+    for grupo in grupos.values():
+        itens = sorted(grupo["itens"], key=lambda l: str(l["data"]))
+        if len(itens) < minimo:
+            continue
+        datas = [d for d in (_data_lanc(l) for l in itens) if d]
+        if len(datas) < minimo:
+            continue
+        valores = [float(l["valor"]) for l in itens]
+        total = round(sum(valores), 2)
+        anualizado = round(total * 365.25 / dias, 2)
+        mensal = round(anualizado / 12, 2)
+        total_mes = round(sum(
+            float(l["valor"]) for l in itens
+            if str(l["data"])[:7] == f"{hoje.year:04d}-{hoje.month:02d}"),
+            2)
+        intervalos = [(b - a).days
+                      for a, b in zip(datas, datas[1:])
+                      if (b - a).days > 0]
+        intervalo = _mediana(intervalos) if intervalos else None
+        if intervalo is None:
+            frequencia = "irregular"
+        elif intervalo <= 2:
+            frequencia = "quase todo dia"
+        elif intervalo <= 9:
+            frequencia = "semanal"
+        elif intervalo <= 18:
+            frequencia = "quinzenal"
+        elif intervalo <= 45:
+            frequencia = "mensal"
+        elif intervalo <= 100:
+            frequencia = "trimestral"
+        else:
+            frequencia = f"a cada ~{round(intervalo)} dias"
+        metade1 = sum(float(l["valor"]) for l in itens
+                      if _data_lanc(l) < meio)
+        metade2 = total - metade1
+        dias1 = max((meio - inicio).days, 1)
+        dias2 = max(dias - dias1, 1)
+        ritmo1, ritmo2 = metade1 / dias1, metade2 / dias2
+        if ritmo1 <= 0:
+            tendencia = "subindo" if ritmo2 > 0 else "estável"
+            variacao = None
+        else:
+            variacao = ritmo2 / ritmo1 - 1
+            tendencia = ("subindo" if variacao > 0.15
+                         else "caindo" if variacao < -0.15
+                         else "estável")
+        marcacao = marcacoes.get(grupo["chave"]) or {}
+        resultado.append({
+            "chave": grupo["chave"], "rotulo": grupo["rotulo"],
+            "tipo": grupo["tipo"], "categoria": grupo["categoria"],
+            "ocorrencias": len(itens),
+            "meses_ativos": len({str(l["data"])[:7]
+                                 for l in itens}),
+            "valor_tipico": round(_mediana(valores), 2),
+            "total_periodo": total, "total_mes": total_mes,
+            "custo_mensal": mensal,
+            "custo_anualizado": anualizado,
+            "economia_parar_ano": anualizado,
+            "economia_metade_ano": round(anualizado / 2, 2),
+            "economia_10_ano": round(anualizado * 0.10, 2),
+            "economia_20_ano": round(anualizado * 0.20, 2),
+            "frequencia": frequencia,
+            "intervalo_mediano_dias": intervalo,
+            "primeira_data": datas[0].isoformat(),
+            "ultima_data": datas[-1].isoformat(),
+            "tendencia": tendencia,
+            "variacao_tendencia": (round(variacao, 4)
+                                   if variacao is not None
+                                   else None),
+            "classe": marcacao.get("classe", "a_classificar"),
+            "meta": marcacao.get("meta", ""),
+            "marcado_em": marcacao.get("marcado_em"),
+            "base_mensal": float(marcacao.get("base_mensal") or 0),
+            "ids": [l["id"] for l in itens],
+        })
+    return sorted(resultado,
+                  key=lambda d: d["custo_anualizado"], reverse=True)
+
+
+def acompanhamento_destino(chave, marcacao, lancamentos, hoje=None):
+    """Gasto depois de marcar parar/reduzir, sem inventar economia.
+
+    Compara a média mensal desde a marcação com a base mensal
+    registrada ao marcar. Menos de 30 dias depois, declara que
+    ainda não dá para concluir.
+    """
+    hoje = hoje or date.today()
+    marcacao = marcacao or {}
+    marcado = _data_iso_ou_none(marcacao.get("marcado_em"))
+    if not marcacao.get("meta") or not marcado:
+        return None
+    inicio = date.fromisoformat(marcado)
+    dias = max((hoje - inicio).days, 0)
+    depois = [l for l in sem_transferencias_internas(lancamentos)
+              if (chave_destino(l) or (None,))[0] == chave
+              and _data_lanc(l) and inicio < _data_lanc(l) <= hoje]
+    total_depois = round(sum(float(l["valor"]) for l in depois), 2)
+    base = float(marcacao.get("base_mensal") or 0)
+    media_depois = (round(total_depois * 30.44 / dias, 2)
+                    if dias > 0 else 0.0)
+    if dias < 30:
+        status = "cedo"
+    elif base <= 0:
+        status = "sem_base"
+    elif media_depois < base * 0.9:
+        status = "caiu"
+    elif media_depois > base * 1.1:
+        status = "subiu"
+    else:
+        status = "igual"
+    return {
+        "meta": marcacao["meta"], "marcado_em": marcado,
+        "dias": dias, "ocorrencias_depois": len(depois),
+        "total_depois": total_depois,
+        "media_mensal_depois": media_depois,
+        "base_mensal": round(base, 2),
+        "diferenca_mensal": round(media_depois - base, 2),
+        "status": status,
+    }
+
+
+def filtrar_drilldown(lancamentos, filtro, inicio, fim):
+    """Lançamentos de um clique: categoria, pessoa, recorrência,
+    mês ou descrição. Retorna lista ordenada da mais recente."""
+    # Drill de mês também respeita o período escolhido: em
+    # Personalizado parcial, o histórico é a interseção, para o
+    # total fechar com o item clicado.
+    do_periodo = no_periodo(lancamentos, inicio, fim)
+    tipo = filtro.get("tipo")
+    if tipo == "categoria":
+        selecionados = [l for l in do_periodo
+                        if l["categoria"] == filtro["valor"]
+                        and l["tipo"] == "despesa"]
+    elif tipo == "pessoa":
+        selecionados = []
+        for lanc in do_periodo:
+            extraido = extrair_contraparte(lanc.get("descricao"))
+            if extraido and extraido[0] == filtro["valor"]:
+                selecionados.append(lanc)
+    elif tipo in ("recorrencia", "destino"):
+        ids = set(filtro.get("ids") or [])
+        selecionados = [l for l in do_periodo if l["id"] in ids]
+    elif tipo == "mes":
+        prefixo = f"{filtro['ano']:04d}-{filtro['mes']:02d}"
+        selecionados = [l for l in do_periodo
+                        if str(l["data"])[:7] == prefixo]
+    elif tipo == "descricao":
+        selecionados = [l for l in do_periodo
+                        if _normalizar_nome(mascarar_documentos(
+                            l["descricao"])) == filtro["valor"]]
+    else:
+        selecionados = list(do_periodo)
+    return sorted(selecionados, key=lambda l: str(l["data"]),
+                  reverse=True)
+
+
+# --------------------------------------------------------------------------
+# Projeção 2027 (função pura, testável)
+# --------------------------------------------------------------------------
+
+def projecao_2027():
+    config = carregar_config()
+    recorrentes = sum(r["valor"] for r in config["recorrentes"]
+                      if r["tipo"] == "despesa")
+    pontuais = {}
+    for pontual in config["pontuais"]:
+        ano, mes = int(pontual["data"][:4]), int(pontual["data"][5:7])
+        if ano == 2027:
+            pontuais[mes] = pontuais.get(mes, 0.0) + pontual["valor"]
+    linhas = []
+    acumulado = 0.0
+    tesouro_acumulado = 0.0
+    for mes in range(1, 13):
+        receita = liquido_do_mes(2027, mes)
+        pontual = pontuais.get(mes, 0.0)
+        tesouro = (config["tesouro_mensal"]
+                   if config["tesouro_inicio"]
+                   and f"2027-{mes:02d}" >= config["tesouro_inicio"]
+                   else 0.0)
+        resultado = receita - recorrentes - pontual - tesouro
+        acumulado += resultado
+        tesouro_acumulado += tesouro
+        linhas.append({
+            "Mês": MESES_PT[mes - 1].capitalize(),
+            "Receita": receita,
+            "Recorrentes": -recorrentes,
+            "Pontuais": -pontual,
+            "Tesouro Direto": -tesouro,
+            "Resultado": resultado,
+            "Acumulado": acumulado,
+            "Tesouro acumulado": tesouro_acumulado,
+        })
+    return linhas
+
+# --------------------------------------------------------------------------
+# Dois bolsos: adiantamento e salário
+# --------------------------------------------------------------------------
+# Regra do dono: o saldo é interpretado de duas formas. O
+# adiantamento (valor e dia na configuração) cobre os compromissos
+# com vencimento até o dia de corte (padrão 20); o salário mensal
+# (líquido menos adiantamento, no último dia útil) cobre os
+# vencimentos depois do corte, até a virada seguinte. Cada
+# lançamento/recorrente/reserva/dívida conta no bolso do seu
+# vencimento, na virada correspondente, sem descontar misturado
+# dos dois bolsos nem do saldo livre bancário (disponível menos
+# reservas), que continua sendo outra conta.
+
+ROTULOS_BOLSO = {"adiantamento": "Bolso Adiantamento",
+                 "salario": "Bolso Salário"}
+
+
+def feriados_nacionais(ano):
+    """Feriados nacionais fixos e móveis (Páscoa pelo computus).
+
+    Não inclui feriados estaduais/municipais nem pontos
+    facultativos: o último dia útil é aproximação declarada.
+    """
+    # Computus gregoriano (domingo de Páscoa).
+    a, b, c = ano % 19, ano // 100, ano % 100
+    d, e = b // 4, b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    mes_pascoa = (h + l - 7 * m + 114) // 31
+    dia_pascoa = ((h + l - 7 * m + 114) % 31) + 1
+    pascoa = date(ano, mes_pascoa, dia_pascoa)
+    feriados = {
+        date(ano, 1, 1),    # Confraternização Universal
+        date(ano, 4, 21),   # Tiradentes
+        date(ano, 5, 1),    # Dia do Trabalho
+        date(ano, 9, 7),    # Independência
+        date(ano, 10, 12),  # Nossa Senhora Aparecida
+        date(ano, 11, 2),   # Finados
+        date(ano, 11, 15),  # Proclamação da República
+        date(ano, 11, 20),  # Consciência Negra (nacional)
+        date(ano, 12, 25),  # Natal
+        pascoa - timedelta(days=48),  # segunda de Carnaval
+        pascoa - timedelta(days=47),  # terça de Carnaval
+        pascoa - timedelta(days=2),   # Sexta-feira Santa
+        pascoa + timedelta(days=60),  # Corpus Christi
+    }
+    return feriados
+
+
+def ultimo_dia_util(ano, mes):
+    """Último dia útil do mês (seg-sex, sem feriado nacional)."""
+    dia = date(ano, mes, calendar.monthrange(ano, mes)[1])
+    feriados = feriados_nacionais(ano)
+    while dia.weekday() >= 5 or dia in feriados:
+        dia -= timedelta(days=1)
+    return dia
+
+
+def bolso_da_data(data_ou_dia, corte=20):
+    """Bolso de um vencimento: até o corte, adiantamento."""
+    if isinstance(data_ou_dia, (date, datetime)):
+        dia = data_ou_dia.day
+    else:
+        texto = str(data_ou_dia or "")
+        try:
+            dia = date.fromisoformat(texto[:10]).day
+        except ValueError:
+            dia = int(data_ou_dia)
+    return "adiantamento" if dia <= int(corte) else "salario"
+
+
+def _data_bolso_ou_none(valor):
+    if not valor:
+        return None
+    try:
+        return date.fromisoformat(str(valor)[:10])
+    except ValueError:
+        return None
+
+
+def _liquido_config(config, ano, mes):
+    especial = (config.get("liquido_especial") or {}).get(
+        f"{ano:04d}-{mes:02d}")
+    if especial is not None:
+        return float(especial)
+    return float(config.get("liquido_padrao") or 0)
+
+
+def ciclo_bolsos(ano, mes, config=None, lancamentos=None,
+                 reservas=None, dividas=None):
+    """Um ciclo mensal nos dois bolsos (função pura, testável).
+
+    Entra: adiantamento no dia configurado e salário (líquido do
+    mês menos adiantamento) no último dia útil. Comprometido:
+    recorrentes de despesa, investimento mensal, reservas ativas
+    e dívidas abertas com vencimento no mês, mais lançamentos
+    pendentes, cada um no bolso do seu dia. Já saiu: lançamentos
+    pagos de despesa/investimento do mês, no bolso da data.
+    Compromisso que já virou lançamento pago (mesmo valor e nome
+    correspondente) sai do comprometido e conta uma vez só, no
+    já saiu. Sobra de cada bolso = entra − comprometido − saiu;
+    bolso estourado é sobra negativa, mesmo se o outro sobrar.
+    Itens sem data (reserva sem uso previsto, dívida sem
+    vencimento) são listados à parte, sem inventar bolso.
+    """
+    config = config if config is not None else carregar_config()
+    corte = int(config.get("dia_corte_bolso") or 20)
+    dia_adiant = int(config.get("dia_adiantamento") or 15)
+    ultimo_dia = calendar.monthrange(ano, mes)[1]
+    liquido = round(_liquido_config(config, ano, mes), 2)
+    adiantamento = round(float(config.get("adiantamento") or 0), 2)
+    salario = round(liquido - adiantamento, 2)
+    configurado = liquido > 0 and adiantamento > 0
+
+    def data_do_dia(dia):
+        return date(ano, mes, min(max(int(dia), 1), ultimo_dia))
+
+    compromissos = []
+
+    def compromisso(nome, valor, quando, origem, detalhe=""):
+        valor = round(float(valor or 0), 2)
+        if valor <= 0 or quando is None:
+            return
+        compromissos.append({
+            "nome": str(nome or origem), "valor": valor,
+            "data": quando.isoformat(), "origem": origem,
+            "detalhe": detalhe,
+            "bolso": bolso_da_data(quando, corte),
+            "estado": "comprometido"})
+
+    for rec in config.get("recorrentes") or []:
+        if rec.get("tipo") == "despesa":
+            compromisso(rec.get("nome"), rec.get("valor"),
+                        data_do_dia(rec.get("dia") or 1),
+                        "Recorrente", rec.get("categoria") or "")
+    inicio_tesouro = config.get("tesouro_inicio")
+    if (float(config.get("tesouro_mensal") or 0) > 0
+            and inicio_tesouro
+            and f"{ano:04d}-{mes:02d}" >= str(inicio_tesouro)):
+        compromisso("Investimento mensal",
+                    config.get("tesouro_mensal"), data_do_dia(6),
+                    "Investimento")
+    sem_data = []
+    for reserva in reservas or []:
+        if (reserva.get("status", "ativa") != "ativa"
+                or reserva.get("excluido_em")):
+            continue
+        quando = _data_bolso_ou_none(reserva.get("data_prevista"))
+        if quando is None:
+            sem_data.append({
+                "nome": str(reserva.get("nome") or "Reserva"),
+                "valor": round(float(reserva.get("valor") or 0), 2),
+                "origem": "Reserva sem data de uso"})
+        elif (quando.year, quando.month) == (ano, mes):
+            compromisso(reserva.get("nome"), reserva.get("valor"),
+                        quando, "Reserva",
+                        reserva.get("banco") or "")
+    for divida in dividas or []:
+        if (divida.get("status") == "quitada"
+                or divida.get("excluido_em")
+                or int(divida.get("oculta") or 0)):
+            continue
+        valor = float(divida.get("valor_parcela") or 0) or float(
+            divida.get("valor_atual") or 0)
+        quando = _data_bolso_ou_none(divida.get("vencimento"))
+        if quando is None:
+            if valor > 0:
+                sem_data.append({
+                    "nome": str(divida.get("credor") or "Dívida"),
+                    "valor": round(valor, 2),
+                    "origem": "Dívida sem vencimento"})
+        elif (quando.year, quando.month) == (ano, mes):
+            compromisso(divida.get("credor"), valor, quando,
+                        "Dívida", divida.get("banco") or "")
+
+    do_mes_lanc = []
+    for lanc in lancamentos or []:
+        quando = _data_bolso_ou_none(lanc.get("data"))
+        if quando is None or (quando.year, quando.month) != (ano, mes):
+            continue
+        if lanc.get("tipo") not in ("despesa", "investimento"):
+            continue
+        if int(lanc.get("transferencia_interna") or 0):
+            continue
+        do_mes_lanc.append((quando, lanc))
+
+    saiu = []
+    for quando, lanc in do_mes_lanc:
+        if not int(lanc.get("pago") or 0):
+            continue
+        saiu.append({
+            "nome": str(lanc.get("descricao") or "Lançamento"),
+            "valor": round(float(lanc.get("valor") or 0), 2),
+            "data": quando.isoformat(), "origem": "Lançamento pago",
+            "detalhe": lanc.get("categoria") or "",
+            "bolso": bolso_da_data(quando, corte),
+            "estado": "saiu"})
+
+    # Compromisso já pago não conta duas vezes: casa por valor
+    # exato e nome contido (sem acento/caixa), no mesmo bolso.
+    def _casa(item, outro):
+        if item["valor"] != outro["valor"]:
+            return False
+        nome_a = _normalizar_nome(item["nome"])
+        nome_b = _normalizar_nome(outro["nome"])
+        return bool(nome_a and nome_b
+                    and (nome_a in nome_b or nome_b in nome_a))
+
+    saiu_restante = list(saiu)
+    for comp in compromissos:
+        for item in list(saiu_restante):
+            if item["bolso"] == comp["bolso"] and _casa(comp, item):
+                comp["estado"] = "ja_saiu"
+                saiu_restante.remove(item)
+                break
+    # Lançamento pendente que não é um compromisso já listado
+    # também compromete o bolso do vencimento dele.
+    for quando, lanc in do_mes_lanc:
+        if int(lanc.get("pago") or 0):
+            continue
+        item = {
+            "nome": str(lanc.get("descricao") or "Lançamento"),
+            "valor": round(float(lanc.get("valor") or 0), 2),
+            "data": quando.isoformat(),
+            "origem": "Lançamento pendente",
+            "detalhe": lanc.get("categoria") or "",
+            "bolso": bolso_da_data(quando, corte),
+            "estado": "comprometido"}
+        if item["valor"] <= 0:
+            continue
+        if any(c["bolso"] == item["bolso"] and _casa(c, item)
+               for c in compromissos):
+            continue
+        compromissos.append(item)
+
+    bolsos = {}
+    entradas = {
+        "adiantamento": (adiantamento, data_do_dia(dia_adiant)),
+        "salario": (salario, ultimo_dia_util(ano, mes)),
+    }
+    for chave in ("adiantamento", "salario"):
+        entra, data_entrada = entradas[chave]
+        itens_comp = sorted(
+            (c for c in compromissos
+             if c["bolso"] == chave and c["estado"] == "comprometido"),
+            key=lambda c: (c["data"], c["nome"].lower()))
+        itens_ja = sorted(
+            (c for c in compromissos
+             if c["bolso"] == chave and c["estado"] == "ja_saiu"),
+            key=lambda c: (c["data"], c["nome"].lower()))
+        itens_saiu = sorted(
+            (s for s in saiu if s["bolso"] == chave),
+            key=lambda s: (s["data"], s["nome"].lower()))
+        comprometido = round(sum(c["valor"] for c in itens_comp), 2)
+        ja_saiu = round(sum(s["valor"] for s in itens_saiu), 2)
+        sobra = round(entra - comprometido - ja_saiu, 2)
+        bolsos[chave] = {
+            "chave": chave, "rotulo": ROTULOS_BOLSO[chave],
+            "entra": entra, "data_entrada": data_entrada.isoformat(),
+            "comprometido": comprometido, "saiu": ja_saiu,
+            "sobra": sobra, "estourado": sobra < 0,
+            "itens_comprometidos": itens_comp,
+            "itens_ja_saiu": itens_ja,
+            "itens_saiu": itens_saiu,
+            "itens": itens_comp + itens_saiu,
+            "fecha": round(entra - comprometido - ja_saiu, 2)
+            == sobra,
+        }
+    agregado = {
+        "entra": round(sum(b["entra"] for b in bolsos.values()), 2),
+        "comprometido": round(
+            sum(b["comprometido"] for b in bolsos.values()), 2),
+        "saiu": round(sum(b["saiu"] for b in bolsos.values()), 2),
+        "sobra": round(sum(b["sobra"] for b in bolsos.values()), 2),
+    }
+    agregado["fecha"] = (
+        round(agregado["entra"] - agregado["comprometido"]
+              - agregado["saiu"], 2) == agregado["sobra"]
+        and agregado["entra"] == liquido)
+    return {
+        "ano": ano, "mes": mes, "configurado": configurado,
+        "liquido": liquido, "adiantamento": adiantamento,
+        "salario": salario, "dia_adiantamento": dia_adiant,
+        "dia_corte": corte, "bolsos": bolsos,
+        "agregado": agregado, "sem_data": sem_data,
+        "algum_estourado": any(b["estourado"]
+                               for b in bolsos.values()),
+    }
+
+
+# Progressão dos meses futuros: mês atual e seguintes, mês a mês
+CATEGORIAS_FIXAS_VARIAVEL = {
+    "Moradia", "Contas e serviços", "Fatura e boleto",
+    "Tarifas e juros", "Investimento", "Assinaturas", "Saúde",
+}
+
+
+def _eh_gasto_variavel(lanc, nomes_recorrentes):
+    """Despesa paga fora dos compromissos fixos conhecidos."""
+    if lanc.get("tipo") != "despesa" or not int(lanc.get("pago") or 0):
+        return False
+    if int(lanc.get("transferencia_interna") or 0):
+        return False
+    if (lanc.get("categoria") or "") in CATEGORIAS_FIXAS_VARIAVEL:
+        return False
+    nome = _normalizar_nome(lanc.get("descricao") or "")
+    return not any(rec and (rec in nome or nome in rec)
+                   for rec in nomes_recorrentes)
+
+
+def gasto_variavel_medio(lancamentos, hoje=None, meses_media=3,
+                         config=None):
+    """Média mensal do gasto variável nos meses completos recentes.
+
+    Só meses completos anteriores ao atual, despesas pagas fora
+    das categorias fixas e dos nomes recorrentes (esses já entram
+    como compromisso). Sem histórico, zero declarado.
+    """
+    hoje = hoje or date.today()
+    config = config if config is not None else carregar_config()
+    nomes = [_normalizar_nome(r.get("nome") or "")
+             for r in config.get("recorrentes") or []]
+    meses_media = max(1, int(meses_media or 3))
+    totais = {}
+    for lanc in lancamentos or []:
+        quando = _data_bolso_ou_none(lanc.get("data"))
+        if quando is None or (quando.year, quando.month) >= (
+                hoje.year, hoje.month):
+            continue
+        if not _eh_gasto_variavel(lanc, nomes):
+            continue
+        chave = (quando.year, quando.month)
+        totais[chave] = totais.get(chave, 0.0) + float(
+            lanc.get("valor") or 0)
+    # Janela: os últimos meses_media meses completos, contando
+    # zero nos meses sem gasto variável registrado.
+    janela = []
+    ano, mes = hoje.year, hoje.month
+    for _ in range(meses_media):
+        mes -= 1
+        if mes == 0:
+            ano, mes = ano - 1, 12
+        janela.append((ano, mes))
+    com_dado = [m for m in janela if m in totais]
+    media = (round(sum(totais[m] for m in janela) / meses_media, 2)
+             if com_dado else 0.0)
+    # Variável já gasto no mês atual (para o restante estimado).
+    atual = 0.0
+    for lanc in lancamentos or []:
+        quando = _data_bolso_ou_none(lanc.get("data"))
+        if (quando is not None
+                and (quando.year, quando.month)
+                == (hoje.year, hoje.month)
+                and _eh_gasto_variavel(lanc, nomes)):
+            atual += float(lanc.get("valor") or 0)
+    atual = round(atual, 2)
+    return {"media": media, "meses_media": meses_media,
+            "meses_com_dado": len(com_dado),
+            "variavel_mes_atual": atual,
+            "totais": {f"{a:04d}-{m:02d}": round(v, 2)
+                       for (a, m), v in sorted(totais.items())}}
+
+
+def _progressao_meses_sem_memo(saldo_inicial, hoje=None, meses=12,
+                               config=None, lancamentos=None,
+                               reservas=None, dividas=None,
+                               incluir_variavel=True,
+                               meses_media=3):
+    """Progressão mês a mês a partir do saldo livre atual.
+
+    Base: saldo livre de hoje, que já reflete tudo que entrou e
+    saiu até hoje. Mês atual soma só o que ainda vai acontecer:
+    entradas com data futura, menos compromissos não pagos do
+    mês, menos o variável restante estimado (média menos o já
+    gasto no mês, piso zero). Meses futuros: líquido cheio por
+    bolso, menos compromissos, lançamentos já pagos lançados
+    para o mês e o variável médio. Resultado de cada mês é a
+    variação projetada do saldo; acumulado fecha mês a mês.
+    Nenhuma receita nova é inventada: entradas são só o líquido
+    configurado (com meses especiais), dividido nos bolsos.
+    """
+    hoje = hoje or date.today()
+    config = config if config is not None else carregar_config()
+    variavel = gasto_variavel_medio(lancamentos, hoje, meses_media,
+                                    config)
+    saldo = round(float(saldo_inicial or 0), 2)
+    linhas = []
+    ano, mes = hoje.year, hoje.month
+    for indice in range(max(1, int(meses or 12))):
+        ciclo = ciclo_bolsos(ano, mes, config=config,
+                             lancamentos=lancamentos,
+                             reservas=reservas, dividas=dividas)
+        atual = indice == 0
+        if atual:
+            entra_considerado = round(sum(
+                b["entra"] for b in ciclo["bolsos"].values()
+                if date.fromisoformat(b["data_entrada"]) > hoje), 2)
+            saiu_considerado = 0.0
+            var_considerado = (
+                max(0.0, round(variavel["media"]
+                               - variavel["variavel_mes_atual"], 2))
+                if incluir_variavel else 0.0)
+        else:
+            entra_considerado = ciclo["agregado"]["entra"]
+            saiu_considerado = ciclo["agregado"]["saiu"]
+            var_considerado = (variavel["media"]
+                               if incluir_variavel else 0.0)
+        comprometido = ciclo["agregado"]["comprometido"]
+        resultado = round(entra_considerado - comprometido
+                          - saiu_considerado - var_considerado, 2)
+        saldo = round(saldo + resultado, 2)
+        itens = [i for b in ciclo["bolsos"].values()
+                 for i in b["itens_comprometidos"]]
+        def _soma_origem(origem):
+            return round(sum(i["valor"] for i in itens
+                             if i["origem"] == origem), 2)
+        linhas.append({
+            "ano": ano, "mes": mes, "atual": atual,
+            "rotulo": f"{MESES_PT[mes - 1]} de {ano}",
+            "rotulo_curto": f"{MESES_PT[mes - 1][:3]}/{str(ano)[2:]}",
+            "liquido": ciclo["liquido"],
+            "adiantamento": ciclo["adiantamento"],
+            "salario": ciclo["salario"],
+            "entra_total": ciclo["agregado"]["entra"],
+            "entra_considerado": entra_considerado,
+            "comprometido": comprometido,
+            "recorrentes": _soma_origem("Recorrente"),
+            "investimento": _soma_origem("Investimento"),
+            "reservas": _soma_origem("Reserva"),
+            "dividas": _soma_origem("Dívida"),
+            "saiu": ciclo["agregado"]["saiu"],
+            "saiu_considerado": saiu_considerado,
+            "variavel": round(var_considerado, 2),
+            "resultado": resultado, "saldo": saldo,
+            "negativo": saldo < 0,
+            "bolsos_estourados": [
+                b["rotulo"] for b in ciclo["bolsos"].values()
+                if b["estourado"]],
+            "ciclo": ciclo,
+            "fecha": True,
+        })
+        mes += 1
+        if mes == 13:
+            ano, mes = ano + 1, 1
+    return {"saldo_inicial": round(float(saldo_inicial or 0), 2),
+            "meses": linhas, "variavel": variavel,
+            "incluir_variavel": bool(incluir_variavel),
+            "configurado": bool(linhas and linhas[0]["ciclo"]
+                                ["configurado"]),
+            "saldo_final": linhas[-1]["saldo"] if linhas else saldo,
+            "algum_negativo": any(l["negativo"] for l in linhas)}
+
+
+def projecao_bolsos(meses=6, config=None, hoje=None,
+                    reservas=None, dividas=None):
+    """Próximos ciclos por bolso, só com compromissos conhecidos.
+
+    Premissas declaradas: líquido e adiantamento da configuração
+    todo mês (mês especial quando houver), recorrentes e
+    investimento mensal repetindo, reservas/dívidas só no mês do
+    vencimento delas, sem gasto variável novo. É planejamento,
+    não promessa.
+    """
+    config = config if config is not None else carregar_config()
+    hoje = hoje or date.today()
+    linhas = []
+    ano, mes = hoje.year, hoje.month
+    for _ in range(max(int(meses), 1)):
+        ciclo = ciclo_bolsos(ano, mes, config=config,
+                             reservas=reservas, dividas=dividas)
+        linhas.append(ciclo)
+        mes += 1
+        if mes > 12:
+            mes, ano = 1, ano + 1
+    return linhas
+
+
+# --------------------------------------------------------------------------
+# Saldo projetado: desconto por janela de vencimento
+# --------------------------------------------------------------------------
+# Refinamento da regra dos bolsos: compromisso futuro desconta do
+# saldo projetado na ABERTURA da janela dele, não só no vencimento.
+# - Vencimento até o dia limite do adiantamento (padrão 16): a
+#   janela abre na virada anterior (dia seguinte ao corte do mês
+#   anterior). Em 28/02, um vencimento de 10/03 já desconta.
+# - Vencimento depois do limite e até o corte (17 a 20 no padrão):
+#   desconta quando o adiantamento entra (dia configurado).
+# - Vencimento depois do corte (depois do dia 20): a janela do
+#   bolso salário abre no dia seguinte ao corte do próprio mês.
+# Exceção por período (configuração do dono, editável/removível):
+# vencimentos dentro do período só passam a descontar na data de
+# início do desconto da exceção, mesmo que a janela geral abrisse
+# antes (ou depois). É assim que um mês específico pode segurar
+# os descontos até uma data combinada.
+# Sem dupla contagem: reserva ativa já saiu do saldo livre, então
+# não desconta de novo (e compromisso casado com reserva também
+# não); lançamento pago já está no saldo bancário; dívida
+# automática de saldo negativo já está refletida no saldo da
+# conta; fatura automática fica fora do disponível, então
+# desconta na janela dela. Cada tratamento é declarado na tela.
+
+def _mes_anterior(ano, mes):
+    return (ano - 1, 12) if mes == 1 else (ano, mes - 1)
+
+
+def _mes_seguinte(ano, mes):
+    return (ano + 1, 1) if mes == 12 else (ano, mes + 1)
+
+
+def _data_do_dia(ano, mes, dia):
+    ultimo = calendar.monthrange(ano, mes)[1]
+    return date(ano, mes, min(max(int(dia), 1), ultimo))
+
+
+def excecao_desconto_de(vencimento, config=None):
+    """Exceção de desconto que cobre o vencimento, ou None."""
+    config = config or {}
+    for excecao in config.get("excecoes_desconto") or []:
+        inicio = _data_bolso_ou_none(excecao.get("inicio"))
+        fim = _data_bolso_ou_none(excecao.get("fim"))
+        if inicio and fim and inicio <= vencimento <= fim:
+            return excecao
+    return None
+
+
+def data_desconto_compromisso(vencimento, config=None):
+    """(data em que passa a descontar, janela) de um vencimento."""
+    config = config or {}
+    excecao = excecao_desconto_de(vencimento, config)
+    if excecao:
+        inicio = _data_bolso_ou_none(excecao.get("inicio_desconto"))
+        if inicio:
+            return inicio, "exceção configurada"
+    corte = int(config.get("dia_corte_bolso") or 20)
+    limite = int(
+        config.get("dia_limite_desconto_adiantamento") or 16)
+    dia_adiant = int(config.get("dia_adiantamento") or 15)
+    if vencimento.day <= limite:
+        ano_ant, mes_ant = _mes_anterior(
+            vencimento.year, vencimento.month)
+        return (_data_do_dia(ano_ant, mes_ant, corte + 1),
+                f"janela do adiantamento (vencimento até o dia "
+                f"{limite})")
+    if vencimento.day <= corte:
+        return (_data_do_dia(vencimento.year, vencimento.month,
+                             dia_adiant),
+                "janela do adiantamento (desconta quando o "
+                "adiantamento entra)")
+    return (_data_do_dia(vencimento.year, vencimento.month,
+                         corte + 1),
+            f"janela do salário (vencimento depois do dia "
+            f"{corte})")
+
+
+def _casa_nome_valor(nome_a, valor_a, nome_b, valor_b):
+    if round(float(valor_a or 0), 2) != round(float(valor_b or 0), 2):
+        return False
+    a = _normalizar_nome(nome_a)
+    b = _normalizar_nome(nome_b)
+    return bool(a and b and (a in b or b in a))
+
+
+def saldo_projetado(saldo_livre, hoje=None, config=None,
+                    lancamentos=None, reservas=None, dividas=None,
+                    horizonte_dias=120):
+    """Saldo projetado com desconto por janela (função pura).
+
+    saldo_atual é o saldo livre bancário (disponível menos
+    reservas). Descontam os compromissos cuja janela já abriu
+    até hoje; os demais viram linha do tempo de próximos
+    descontos agrupados pela data em que passam a descontar.
+    Compromissos considerados, dentro do horizonte: recorrentes
+    e investimento mensal (ocorrências de hoje em diante),
+    pontuais futuros, lançamentos pendentes, dívidas manuais e
+    faturas automáticas com vencimento. Fora, declarados:
+    reservas ativas (já subtraídas do saldo livre), compromisso
+    casado com reserva, já pago, duplicado de outro compromisso,
+    dívida automática de saldo negativo (já no saldo bancário)
+    e compromisso sem data.
+    """
+    config = config if config is not None else carregar_config()
+    hoje = hoje or date.today()
+    saldo_atual = round(float(saldo_livre or 0), 2)
+    limite_horizonte = hoje + timedelta(days=int(horizonte_dias))
+    candidatos = []
+    excluidos = []
+
+    def candidato(nome, valor, vencimento, origem, detalhe="",
+                  prioridade=3):
+        valor = round(float(valor or 0), 2)
+        if valor <= 0:
+            return
+        if vencimento is None:
+            excluidos.append({
+                "nome": str(nome or origem), "valor": valor,
+                "origem": origem, "data": None,
+                "motivo": "sem data de vencimento: não desconta "
+                          "até ter data"})
+            return
+        if vencimento > limite_horizonte:
+            return
+        candidatos.append({
+            "nome": str(nome or origem), "valor": valor,
+            "data": vencimento.isoformat(), "origem": origem,
+            "detalhe": detalhe, "prioridade": prioridade,
+            "bolso": bolso_da_data(
+                vencimento,
+                int(config.get("dia_corte_bolso") or 20))})
+
+    # Recorrentes e investimento: ocorrências de hoje em diante
+    # (ocorrência passada é do ciclo anterior, já refletida).
+    ano, mes = hoje.year, hoje.month
+    for _ in range(5):
+        for rec in config.get("recorrentes") or []:
+            if rec.get("tipo") == "despesa":
+                quando = _data_do_dia(ano, mes, rec.get("dia") or 1)
+                if quando >= hoje:
+                    candidato(rec.get("nome"), rec.get("valor"),
+                              quando, "Recorrente",
+                              rec.get("categoria") or "",
+                              prioridade=4)
+        inicio_tesouro = config.get("tesouro_inicio")
+        if (float(config.get("tesouro_mensal") or 0) > 0
+                and inicio_tesouro
+                and f"{ano:04d}-{mes:02d}" >= str(inicio_tesouro)):
+            quando = _data_do_dia(ano, mes, 6)
+            if quando >= hoje:
+                candidato("Investimento mensal",
+                          config.get("tesouro_mensal"), quando,
+                          "Investimento", prioridade=4)
+        ano, mes = _mes_seguinte(ano, mes)
+    for pontual in config.get("pontuais") or []:
+        quando = _data_bolso_ou_none(pontual.get("data"))
+        if quando and quando >= hoje:
+            candidato(pontual.get("descricao"),
+                      pontual.get("valor"), quando, "Pontual",
+                      pontual.get("categoria") or "", prioridade=3)
+    pagos = []
+    for lanc in lancamentos or []:
+        if lanc.get("tipo") not in ("despesa", "investimento"):
+            continue
+        if int(lanc.get("transferencia_interna") or 0):
+            continue
+        quando = _data_bolso_ou_none(lanc.get("data"))
+        if int(lanc.get("pago") or 0):
+            if quando:
+                pagos.append((quando, lanc))
+            continue
+        candidato(lanc.get("descricao"), lanc.get("valor"),
+                  quando, "Lançamento pendente",
+                  lanc.get("categoria") or "", prioridade=1)
+    for divida in dividas or []:
+        if (divida.get("status") == "quitada"
+                or divida.get("excluido_em")
+                or int(divida.get("oculta") or 0)):
+            continue
+        valor = float(divida.get("valor_parcela") or 0) or float(
+            divida.get("valor_atual") or 0)
+        if valor <= 0:
+            continue
+        if (divida.get("origem") == "automatica"
+                and divida.get("tipo_automatica")
+                == "saldo_negativo"):
+            excluidos.append({
+                "nome": str(divida.get("credor") or "Dívida"),
+                "valor": round(valor, 2),
+                "origem": "Dívida automática de saldo negativo",
+                "data": divida.get("vencimento"),
+                "motivo": "já está refletida no saldo bancário: "
+                          "não desconta de novo"})
+            continue
+        origem = ("Fatura automática"
+                  if divida.get("origem") == "automatica"
+                  else "Dívida")
+        candidato(divida.get("credor"), valor,
+                  _data_bolso_ou_none(divida.get("vencimento")),
+                  origem, divida.get("banco") or "", prioridade=2)
+    reservas_ativas = [
+        r for r in reservas or []
+        if r.get("status", "ativa") == "ativa"
+        and not r.get("excluido_em")]
+    for reserva in reservas_ativas:
+        excluidos.append({
+            "nome": str(reserva.get("nome") or "Reserva"),
+            "valor": round(float(reserva.get("valor") or 0), 2),
+            "origem": "Reserva ativa",
+            "data": reserva.get("data_prevista"),
+            "motivo": "já subtraída do saldo livre: não "
+                      "desconta de novo no projetado"})
+
+    # Sem dupla contagem, nesta ordem: casado com reserva, já
+    # pago (mesmo valor/nome, pago no mês do vencimento ou nos
+    # 31 dias anteriores a ele) e duplicado de compromisso de
+    # maior prioridade com vencimento próximo.
+    mantidos = []
+    for item in sorted(candidatos,
+                       key=lambda c: (c["prioridade"], c["data"])):
+        venc = date.fromisoformat(item["data"])
+        reserva = next(
+            (r for r in reservas_ativas
+             if _casa_nome_valor(item["nome"], item["valor"],
+                                 r.get("nome"), r.get("valor"))),
+            None)
+        if reserva:
+            excluidos.append({**item, "motivo":
+                              "coberto pela reserva "
+                              f"“{reserva.get('nome')}”, já fora "
+                              "do saldo livre"})
+            continue
+        if any(_casa_nome_valor(item["nome"], item["valor"],
+                                lanc.get("descricao"),
+                                lanc.get("valor"))
+               and (quando.year, quando.month)
+               == (venc.year, venc.month)
+               for quando, lanc in pagos):
+            excluidos.append({**item, "motivo":
+                              "já pago: o valor já saiu do "
+                              "saldo bancário"})
+            continue
+        if any(_casa_nome_valor(item["nome"], item["valor"],
+                                outro["nome"], outro["valor"])
+               and abs((venc - date.fromisoformat(
+                   outro["data"])).days) <= 10
+               for outro in mantidos):
+            excluidos.append({**item, "motivo":
+                              "mesmo compromisso já contado por "
+                              "outra origem"})
+            continue
+        mantidos.append(item)
+
+    aplicados, futuros = [], []
+    for item in mantidos:
+        venc = date.fromisoformat(item["data"])
+        desconto, janela = data_desconto_compromisso(venc, config)
+        item = {**item, "data_desconto": desconto.isoformat(),
+                "janela": janela}
+        (aplicados if desconto <= hoje else futuros).append(item)
+    aplicados.sort(key=lambda c: (c["data"], c["nome"].lower()))
+    futuros.sort(key=lambda c: (c["data_desconto"], c["data"],
+                                c["nome"].lower()))
+    total_descontado = round(
+        sum(c["valor"] for c in aplicados), 2)
+    projetado = round(saldo_atual - total_descontado, 2)
+    proximos = []
+    for item in futuros:
+        if proximos and proximos[-1]["data"] == item["data_desconto"]:
+            grupo = proximos[-1]
+        else:
+            grupo = {"data": item["data_desconto"], "itens": [],
+                     "total": 0.0}
+            proximos.append(grupo)
+        grupo["itens"].append(item)
+        grupo["total"] = round(grupo["total"] + item["valor"], 2)
+    # Entradas futuras entram na linha do tempo: projetar só os
+    # descontos, sem adiantamento/salário que caem antes deles,
+    # mostraria um saldo que nunca vai existir.
+    entradas_futuras = []
+    ano_e, mes_e = hoje.year, hoje.month
+    while date(ano_e, mes_e, 1) <= limite_horizonte:
+        liquido_mes = _liquido_config(config, ano_e, mes_e)
+        adiant_mes = float(config.get("adiantamento") or 0)
+        for rotulo, valor, quando in (
+                ("Adiantamento", adiant_mes,
+                 _data_do_dia(ano_e, mes_e,
+                              int(config.get("dia_adiantamento")
+                                  or 15))),
+                ("Salário", liquido_mes - adiant_mes,
+                 ultimo_dia_util(ano_e, mes_e))):
+            if valor > 0 and hoje < quando <= limite_horizonte:
+                entradas_futuras.append({
+                    "nome": rotulo, "valor": round(valor, 2),
+                    "data": quando.isoformat()})
+        ano_e, mes_e = _mes_seguinte(ano_e, mes_e)
+    entradas_futuras.sort(key=lambda e: e["data"])
+    saldo_corrente = projetado
+    entradas_restantes = list(entradas_futuras)
+    for grupo in proximos:
+        antes = [e for e in entradas_restantes
+                 if e["data"] <= grupo["data"]]
+        entradas_restantes = [e for e in entradas_restantes
+                              if e["data"] > grupo["data"]]
+        grupo["entradas_antes"] = antes
+        grupo["total_entradas_antes"] = round(
+            sum(e["valor"] for e in antes), 2)
+        saldo_corrente = round(
+            saldo_corrente + grupo["total_entradas_antes"]
+            - grupo["total"], 2)
+        grupo["saldo_projetado_apos"] = saldo_corrente
+    return {
+        "hoje": hoje.isoformat(),
+        "saldo_atual": saldo_atual,
+        "descontos_aplicados": aplicados,
+        "total_descontado": total_descontado,
+        "saldo_projetado": projetado,
+        "proximos_descontos": proximos,
+        "proximo_desconto": proximos[0] if proximos else None,
+        "entradas_futuras": entradas_futuras,
+        "excluidos": excluidos,
+        "horizonte_dias": int(horizonte_dias),
+        "dia_limite": int(
+            config.get("dia_limite_desconto_adiantamento") or 16),
+        "dia_corte": int(config.get("dia_corte_bolso") or 20),
+        "excecoes": config.get("excecoes_desconto") or [],
+        "fecha": round(saldo_atual - total_descontado, 2)
+        == projetado,
+    }
+
+
+
+# --------------------------------------------------------------------------
+# Senha do app: hash forte, bloqueio progressivo, sessão com expiração
+# --------------------------------------------------------------------------
+# APP_PASSWORD_HASH (recomendado): pbkdf2-sha256$iteracoes$salt$hash
+# em base64, gerado por gerar_hash.py. A senha em si nunca fica nos
+# secrets. APP_PASSWORD continua aceito por compatibilidade.
+# PBKDF2-HMAC-SHA256 com 600 mil iterações segue a recomendação atual
+# da OWASP para PBKDF2; Argon2id exigiria dependência extra só para
+# isto, desproporcional num app de usuário único.
+
+PBKDF2_ITERACOES = 600_000
+SESSAO_INATIVIDADE_SEGUNDOS = 30 * 60
+SESSAO_MAXIMA_SEGUNDOS = 12 * 3600
+REAUTENTICACAO_VALIDADE_SEGUNDOS = 5 * 60
+
+# Contador de tentativas no processo (não na sessão): abrir aba nova
+# não zera o bloqueio enquanto o processo viver. Limite honesto:
+# reinicialização do Streamlit Cloud ou múltiplas instâncias zeram —
+# a defesa principal continua sendo senha longa e única.
+_TENTATIVAS_SENHA = {"falhas": 0, "bloqueado_ate": 0.0}
+
+
+def gerar_hash_senha(senha, iteracoes=PBKDF2_ITERACOES, salt=None):
+    salt = salt or os.urandom(16)
+    derivado = hashlib.pbkdf2_hmac("sha256", str(senha).encode("utf-8"),
+                                   salt, int(iteracoes))
+    return "pbkdf2-sha256${}${}${}".format(
+        int(iteracoes),
+        base64.b64encode(salt).decode("ascii"),
+        base64.b64encode(derivado).decode("ascii"))
+
+
+def _verificar_hash_senha(senha, guardado):
+    try:
+        algoritmo, iteracoes, salt_b64, hash_b64 = str(guardado).split("$")
+        if algoritmo != "pbkdf2-sha256":
+            return False
+        iteracoes = int(iteracoes)
+        if not (100_000 <= iteracoes <= 5_000_000):
+            return False
+        salt = base64.b64decode(salt_b64, validate=True)
+        esperado = base64.b64decode(hash_b64, validate=True)
+    except (ValueError, TypeError):
+        return False
+    derivado = hashlib.pbkdf2_hmac("sha256", str(senha).encode("utf-8"),
+                                   salt, iteracoes)
+    return hmac.compare_digest(derivado, esperado)
+
+
+def senha_configurada():
+    return bool(_secret("APP_PASSWORD_HASH") or _secret("APP_PASSWORD"))
+
+
+def verificar_senha(senha):
+    """True se a senha confere com o hash (ou, legado, com APP_PASSWORD)."""
+    guardado = _secret("APP_PASSWORD_HASH")
+    if guardado:
+        return _verificar_hash_senha(senha, guardado)
+    legado = _secret("APP_PASSWORD")
+    if not legado:
+        return False
+    return hmac.compare_digest(
+        hashlib.sha256(str(senha).encode()).hexdigest(),
+        hashlib.sha256(str(legado).encode()).hexdigest())
+
+
+def _registrar_falha_senha(agora=None):
+    """Atraso progressivo: 1,2,4,8s e, da 5ª falha, bloqueio que
+    dobra a cada nova falha (5min, 10min, ... teto de 1h)."""
+    agora = time.time() if agora is None else agora
+    _TENTATIVAS_SENHA["falhas"] += 1
+    falhas = _TENTATIVAS_SENHA["falhas"]
+    if falhas >= 5:
+        atraso = min(300 * (2 ** (falhas - 5)), 3600)
+    else:
+        atraso = 2 ** (falhas - 1)
+    _TENTATIVAS_SENHA["bloqueado_ate"] = agora + atraso
+    return atraso
+
+
+def _registrar_sucesso_senha():
+    _TENTATIVAS_SENHA.update(falhas=0, bloqueado_ate=0.0)
+
+
+def _segundos_bloqueio(agora=None):
+    agora = time.time() if agora is None else agora
+    return max(0.0, _TENTATIVAS_SENHA["bloqueado_ate"] - agora)
+
+
+# --------------------------------------------------------------------------
+# Backup criptografado: AES-256-GCM + PBKDF2-HMAC-SHA256
+# --------------------------------------------------------------------------
+# Envelope JSON versionado; a senha do backup é do dono e não é
+# guardada em lugar nenhum. Sem a senha, o arquivo é inútil — e a
+# restauração sem ela é impossível, por desenho.
+
+BACKUP_FORMATO = "minhas-despesas-backup"
+BACKUP_TAMANHO_MAXIMO = 5_000_000
+
+
+def _aesgcm(chave):
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError as erro:
+        raise ValueError(
+            "biblioteca cryptography não instalada") from erro
+    return AESGCM(chave)
+
+
+def _chave_backup(senha, salt, iteracoes):
+    return hashlib.pbkdf2_hmac("sha256", str(senha).encode("utf-8"),
+                               salt, int(iteracoes), dklen=32)
+
+
+def criptografar_backup(dados, senha):
+    """dados: dict serializável. Retorna bytes do envelope JSON."""
+    if len(str(senha)) < 12:
+        raise ValueError("senha do backup precisa de 12+ caracteres")
+    salt, nonce = os.urandom(16), os.urandom(12)
+    chave = _chave_backup(senha, salt, PBKDF2_ITERACOES)
+    claro = json.dumps(dados, ensure_ascii=False).encode("utf-8")
+    cifrado = _aesgcm(chave).encrypt(
+        nonce, claro, BACKUP_FORMATO.encode("utf-8"))
+    envelope = {
+        "formato": BACKUP_FORMATO, "versao": 1,
+        "kdf": "pbkdf2-sha256", "iteracoes": PBKDF2_ITERACOES,
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "dados": base64.b64encode(cifrado).decode("ascii"),
+    }
+    return json.dumps(envelope).encode("utf-8")
+
+
+def descriptografar_backup(bruto, senha):
+    """Valida envelope e devolve o dict. ValueError se algo não bater
+    (senha errada e arquivo adulterado caem no mesmo erro genérico)."""
+    if len(bruto) > BACKUP_TAMANHO_MAXIMO:
+        raise ValueError("backup grande demais")
+    try:
+        envelope = json.loads(bruto.decode("utf-8"))
+        if envelope.get("formato") != BACKUP_FORMATO:
+            raise ValueError("formato")
+        if int(envelope.get("versao")) != 1:
+            raise ValueError("versao")
+        if envelope.get("kdf") != "pbkdf2-sha256":
+            raise ValueError("kdf")
+        iteracoes = int(envelope["iteracoes"])
+        if not (100_000 <= iteracoes <= 5_000_000):
+            raise ValueError("iteracoes")
+        salt = base64.b64decode(envelope["salt"], validate=True)
+        nonce = base64.b64decode(envelope["nonce"], validate=True)
+        cifrado = base64.b64decode(envelope["dados"], validate=True)
+        if len(salt) != 16 or len(nonce) != 12:
+            raise ValueError("tamanhos")
+    except (ValueError, TypeError, KeyError, AttributeError,
+            UnicodeDecodeError) as erro:
+        raise ValueError("arquivo de backup inválido") from erro
+    chave = _chave_backup(senha, salt, iteracoes)
+    try:
+        claro = _aesgcm(chave).decrypt(
+            nonce, cifrado, BACKUP_FORMATO.encode("utf-8"))
+    except Exception as erro:
+        raise ValueError(
+            "senha do backup incorreta ou arquivo adulterado") from erro
+    dados = json.loads(claro.decode("utf-8"))
+    if not isinstance(dados, dict):
+        raise ValueError("arquivo de backup inválido")
+    return dados
+
+
+def montar_backup():
+    dividas, _origem = listar_dividas()
+    reservas, _origem_r = listar_reservas()
+    metas, _origem_m = listar_metas()
+    classificacoes, _oc = carregar_classificacao_contas()
+    nomes_bancos, _on = carregar_nomes_bancos()
+    marcacoes_destinos, _od = carregar_marcacoes_destinos()
+    return {
+        "nomes_bancos": {"versao": 1, "conexoes": nomes_bancos},
+        "exportado_em": datetime.now(timezone.utc).isoformat(
+            timespec="seconds"),
+        "lancamentos": listar_lancamentos(),
+        "dividas": dividas,
+        "reservas": reservas,
+        "metas": metas,
+        "config": carregar_config(),
+        "classificacao_contas": {"versao": 1,
+                                 "contas": classificacoes},
+        "destinos_recorrentes": {"versao": 1,
+                                 "destinos": marcacoes_destinos},
+    }
+
+
+def _chave_conteudo(lanc):
+    return "|".join(str(lanc.get(c) or "") for c in
+                    ("data", "tipo", "categoria", "descricao",
+                     "valor", "pagamento"))
+
+
+def _pago_de(lanc):
+    valor = lanc.get("pago")
+    if valor is None or valor == "":
+        return 1
+    return 1 if int(valor) else 0
+
+
+def restaurar_backup(dados, restaurar_config=False):
+    """Importa lançamentos/dívidas do backup sem duplicar.
+
+    Retorna contagens. Cada registro passa pela validação central.
+    """
+    if not isinstance(dados, dict):
+        raise ValueError("backup inválido")
+    lancamentos = dados.get("lancamentos") or []
+    dividas = dados.get("dividas") or []
+    reservas = dados.get("reservas") or []
+    metas = dados.get("metas") or []
+    if (len(lancamentos) > LISTAGEM_MAXIMA
+            or len(dividas) > LEITURA_MAXIMA_SECUNDARIA
+            or len(reservas) > LEITURA_MAXIMA_SECUNDARIA
+            or len(metas) > LEITURA_MAXIMA_SECUNDARIA):
+        raise ValueError("backup grande demais")
+    importados = duplicados = rejeitados = 0
+    conteudos_existentes = {
+        _chave_conteudo(l)
+        for l in listar_lancamentos(incluir_excluidos=True)}
+    for lanc in lancamentos:
+        if not isinstance(lanc, dict):
+            rejeitados += 1
+            continue
+        try:
+            if _chave_conteudo(lanc) in conteudos_existentes and not (
+                    lanc.get("origem_id")):
+                duplicados += 1
+                continue
+            origem = _texto_seguro(lanc.get("origem_id"), 200)
+            if not origem:
+                origem = "csv:" + hashlib.sha256(
+                    _chave_conteudo(lanc).encode("utf-8")).hexdigest()[:40]
+            criou = inserir_lancamento(
+                lanc["data"], lanc["tipo"], lanc["categoria"],
+                lanc["descricao"], float(lanc["valor"]),
+                lanc.get("pagamento") or "Pix",
+                int(lanc.get("recorrente") or 0),
+                _pago_de(lanc), origem_id=origem,
+                banco=_texto_seguro(lanc.get("banco"), 60) or None,
+                conta=_texto_seguro(lanc.get("conta"), 80) or None,
+                transferencia_interna=int(
+                    lanc.get("transferencia_interna") or 0),
+                transferencia_grupo=_texto_seguro(
+                    lanc.get("transferencia_grupo"), 80) or None)
+            if criou:
+                importados += 1
+                conteudos_existentes.add(_chave_conteudo(lanc))
+            else:
+                duplicados += 1
+        except (KeyError, TypeError, ValueError):
+            rejeitados += 1
+    existentes, _origem = listar_dividas(incluir_excluidas=True)
+    chaves = {(d["credor"], str(d.get("data_negativacao")),
+               float(d.get("valor_original") or 0)) for d in existentes}
+    chaves_auto = {d.get("origem_chave") for d in existentes
+                   if d.get("origem_chave")}
+    dividas_novas = 0
+    for divida in dividas:
+        if not isinstance(divida, dict):
+            rejeitados += 1
+            continue
+        try:
+            registro = validar_divida(
+                divida.get("credor"), divida.get("valor_original"),
+                divida.get("valor_atual"), divida.get("data_negativacao"),
+                divida.get("status") or "negativada",
+                divida.get("parcelas_total"), divida.get("parcelas_pagas"),
+                divida.get("valor_parcela"), divida.get("vencimento"),
+                divida.get("observacao"),
+                origem=divida.get("origem") or "manual",
+                origem_chave=divida.get("origem_chave"),
+                banco=divida.get("banco") or "",
+                conta=divida.get("conta") or "",
+                tipo_automatica=divida.get("tipo_automatica") or "",
+                oculta=divida.get("oculta") or 0,
+                atualizado_em=divida.get("atualizado_em"))
+        except ValueError:
+            rejeitados += 1
+            continue
+        chave = (registro["credor"], str(registro["data_negativacao"]),
+                 registro["valor_original"])
+        if chave in chaves or (registro["origem_chave"]
+                               and registro["origem_chave"]
+                               in chaves_auto):
+            duplicados += 1
+            continue
+        salvar_divida(registro)
+        chaves.add(chave)
+        if registro["origem_chave"]:
+            chaves_auto.add(registro["origem_chave"])
+        dividas_novas += 1
+    existentes_r, _origem_r = listar_reservas(incluir_excluidas=True)
+    chaves_r = {(r["nome"], str(r.get("data_prevista")),
+                 float(r.get("valor") or 0)) for r in existentes_r}
+    reservas_novas = 0
+    for reserva in reservas:
+        if not isinstance(reserva, dict):
+            rejeitados += 1
+            continue
+        try:
+            registro_r = validar_reserva(
+                reserva.get("nome"), reserva.get("valor"),
+                reserva.get("banco") or "",
+                reserva.get("data_prevista"),
+                reserva.get("observacao") or "",
+                reserva.get("status") or "ativa")
+        except ValueError:
+            rejeitados += 1
+            continue
+        chave_r = (registro_r["nome"], str(registro_r["data_prevista"]),
+                   registro_r["valor"])
+        if chave_r in chaves_r:
+            duplicados += 1
+            continue
+        salvar_reserva(registro_r)
+        chaves_r.add(chave_r)
+        reservas_novas += 1
+    metas_novas = 0
+    existentes_meta, _om = listar_metas(incluir_excluidas=True)
+    chaves_meta = {(m["nome"], float(m.get("valor_alvo") or 0))
+                   for m in existentes_meta}
+    for meta in metas:
+        if not isinstance(meta, dict):
+            rejeitados += 1
+            continue
+        try:
+            registro_m = validar_meta(
+                meta.get("nome"), meta.get("valor_alvo"),
+                meta.get("valor_acumulado") or 0,
+                meta.get("contribuicao_mensal") or 0,
+                meta.get("prazo"))
+        except (ValueError, TypeError):
+            rejeitados += 1
+            continue
+        chave_m = (registro_m["nome"], registro_m["valor_alvo"])
+        if chave_m in chaves_meta:
+            duplicados += 1
+            continue
+        salvar_meta(registro_m)
+        chaves_meta.add(chave_m)
+        metas_novas += 1
+    if isinstance(dados.get("classificacao_contas"), dict):
+        try:
+            mapa = validar_classificacao_contas(
+                dados["classificacao_contas"])
+            for entrada in mapa.values():
+                salvar_classificacao_conta(
+                    entrada["banco"], entrada["rotulo"],
+                    entrada["classe"], entrada["motivo"],
+                    entrada["hash"],
+                    em_dividas=entrada.get("em_dividas", True))
+        except ValueError:
+            rejeitados += 1
+    if isinstance(dados.get("nomes_bancos"), dict):
+        try:
+            mapa_nomes = validar_nomes_bancos(dados["nomes_bancos"])
+            atuais, _on = carregar_nomes_bancos()
+            atuais = dict(atuais)
+            atuais.update(mapa_nomes)
+            _gravar_nomes_bancos(
+                validar_nomes_bancos({"conexoes": atuais}))
+        except ValueError:
+            rejeitados += 1
+    if isinstance(dados.get("destinos_recorrentes"), dict):
+        try:
+            mapa_destinos = validar_marcacoes_destinos(
+                dados["destinos_recorrentes"])
+            for chave_dest, entrada in mapa_destinos.items():
+                salvar_marcacao_destino(
+                    chave_dest, entrada["classe"], entrada["meta"],
+                    rotulo=entrada.get("rotulo") or "",
+                    base_mensal=entrada.get("base_mensal") or 0,
+                    hoje=(date.fromisoformat(entrada["marcado_em"])
+                          if entrada.get("marcado_em")
+                          else None))
+        except ValueError:
+            rejeitados += 1
+    config_restaurada = False
+    if restaurar_config and isinstance(dados.get("config"), dict):
+        salvar_config(dados["config"])
+        config_restaurada = True
+    registrar_auditoria(
+        "backup_restaurado",
+        f"lancamentos={importados} dividas={dividas_novas} "
+        f"reservas={reservas_novas}")
+    return {"importados": importados, "duplicados": duplicados,
+            "rejeitados": rejeitados, "dividas_novas": dividas_novas,
+            "reservas_novas": reservas_novas,
+            "metas_novas": metas_novas,
+            "config_restaurada": config_restaurada}
+
+
+# --------------------------------------------------------------------------
+# Interface
+# --------------------------------------------------------------------------
+
+
+def css_tema(escuro=False):
+    """Layout de aplicativo bancário calculado para iPhone 13
+    (390x844 pontos CSS, Safari/atalho), desktop preservado.
+
+    Áreas do CSS, nesta ordem: tokens, base e áreas seguras,
+    tipografia, cabeçalho, navegação, cartões e saldo, botões,
+    formulários, listas e tabelas, gráficos, alertas, mobile
+    (<=480px, cobre os 390px do iPhone 13) e acessibilidade.
+    Seletores preferem data-testid e classes próprias do app;
+    classes internas geradas do Streamlit são evitadas.
+    Limitação declarada: o Streamlit controla a meta viewport,
+    então env(safe-area-inset-*) só rende o efeito completo se
+    o viewport-fit=cover estiver ativo na página servida; os
+    paddings mínimos garantem respiro de qualquer forma.
+    """
+    if escuro:
+        fundo, superficie, texto, suave, borda, trilho = (
+            "#0B1220", "#111C2E", "#E8EEF4", "#A7B6C6", "#24344D",
+            "#1E2C42")
+        sombra = "0 8px 24px rgba(0,0,0,.35)"
+        vidro = "rgba(11,18,32,.88)"
+    else:
+        fundo, superficie, texto, suave, borda, trilho = (
+            "#F7FAF9", "#FFFFFF", "#10201D", "#43554F", "#DCE7E3",
+            "#E3EBE8")
+        sombra = "0 8px 24px rgba(8,63,59,.08)"
+        vidro = "rgba(247,250,249,.88)"
+    return f"""
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&display=swap');
+
+  /* ===== Tokens ===== */
+  :root {{ --fundo:{fundo}; --superficie:{superficie}; --texto:{texto};
+    --suave:{suave}; --borda:{borda}; --trilho:{trilho};
+    --primaria:#0B5A52; --primaria-viva:#0F766E;
+    --raio-cartao:20px; --raio-controle:14px;
+    --sombra:{sombra}; --vidro:{vidro};
+    --margem:max(16px, env(safe-area-inset-left));
+    --margem-dir:max(16px, env(safe-area-inset-right)); }}
+
+  /* ===== Base e áreas seguras ===== */
+  html {{ -webkit-text-size-adjust:100%; }}
+  body {{ overscroll-behavior-y:none; }}
+  .stApp {{ background:var(--fundo); color:var(--texto); }}
+  .block-container {{ max-width:880px; margin:0 auto;
+    padding:calc(16px + env(safe-area-inset-top)) var(--margem-dir)
+            calc(56px + env(safe-area-inset-bottom)) var(--margem);
+    overflow-x:clip; }}
+  header[data-testid="stHeader"] {{ background:transparent; }}
+  footer {{ visibility:hidden; }}
+
+  /* ===== Tipografia (escala clara, números tabulares) ===== */
+  html, body, [class*="css"], button, input, select, textarea {{
+    font-family:Manrope, Inter, -apple-system, BlinkMacSystemFont,
+                 "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }}
+  body, p, li {{ font-size:1rem; line-height:1.55; }}
+  h1 {{ font-size:1.75rem !important; font-weight:800;
+    letter-spacing:-.02em; line-height:1.15;
+    margin:0 0 4px !important; }}
+  h2 {{ font-size:1.3rem !important; font-weight:800;
+    letter-spacing:-.01em; margin:32px 0 12px !important; }}
+  h3 {{ font-size:1.08rem !important; font-weight:700;
+    margin:24px 0 8px !important; }}
+  [data-testid="stMetricValue"], .numero, .vencimento,
+  .linha-analise {{ font-variant-numeric:tabular-nums;
+    letter-spacing:-.01em; }}
+  [data-testid="stCaptionContainer"] {{ opacity:.85;
+    font-size:.88rem; line-height:1.5; }}
+
+  /* ===== Cabeçalho compacto e fixo no topo ===== */
+  .st-key-cabecalho_app {{ position:sticky;
+    top:calc(0px + env(safe-area-inset-top)); z-index:60;
+    background:var(--vidro); backdrop-filter:blur(14px);
+    -webkit-backdrop-filter:blur(14px);
+    border-bottom:1px solid var(--borda);
+    margin:0 calc(-1 * var(--margem-dir)) 16px
+           calc(-1 * var(--margem));
+    padding:10px var(--margem-dir) 10px var(--margem); }}
+  .st-key-cabecalho_app h1 {{ font-size:1.35rem !important; }}
+  .st-key-cabecalho_app [data-testid="stImage"] img {{
+    border-radius:14px; }}
+
+  /* ===== Navegação em pílulas (desktop: topo; mobile: base) ===== */
+  div[data-testid="stSegmentedControl"] {{ margin:8px 0 16px; }}
+  div[data-testid="stSegmentedControl"] > div {{
+    display:flex; flex-wrap:nowrap; gap:8px; overflow-x:auto;
+    padding:4px 2px 8px; scrollbar-width:none;
+    -webkit-overflow-scrolling:touch; }}
+  div[data-testid="stSegmentedControl"] > div::-webkit-scrollbar {{
+    display:none; }}
+  div[data-testid="stSegmentedControl"] button {{
+    flex:0 0 auto; min-height:48px; padding:10px 18px;
+    border-radius:999px !important;
+    border:1px solid var(--borda) !important;
+    background:var(--superficie) !important;
+    color:var(--texto) !important; font-weight:700;
+    font-size:.98rem; white-space:nowrap; cursor:pointer;
+    transition:background .15s ease, color .15s ease,
+               transform .1s ease; }}
+  div[data-testid="stSegmentedControl"] button:active {{
+    transform:scale(.97); }}
+  div[data-testid="stSegmentedControl"] button[aria-checked="true"],
+  div[data-testid="stSegmentedControl"] button[aria-pressed="true"] {{
+    background:var(--primaria) !important;
+    border-color:var(--primaria) !important;
+    color:#FFFFFF !important; }}
+
+  /* ===== Cartão de saldo e cartões de seção ===== */
+  .cartao-saldo {{ background:linear-gradient(145deg,#0B5A52,#083F3B);
+    color:#FFFFFF; border-radius:24px; padding:24px;
+    margin:8px 0 16px; box-shadow:var(--sombra); }}
+  .cartao-saldo .rotulo {{ font-size:.8rem; font-weight:700;
+    text-transform:uppercase; letter-spacing:.08em;
+    color:#BFE8E1; }}
+  .cartao-saldo .valor {{ font-size:2.6rem; font-weight:800;
+    line-height:1.12; font-variant-numeric:tabular-nums;
+    margin:4px 0; overflow-wrap:anywhere; }}
+  .cartao-saldo .detalhe {{ font-size:.92rem; color:#E6F4F1;
+    line-height:1.5; }}
+  .cartao-saldo.negativo {{ background:linear-gradient(145deg,#991B1B,#7F1D1D); }}
+  .cartao-saldo.negativo .rotulo {{ color:#F5C6C6; }}
+  .cartao-saldo.negativo .detalhe {{ color:#FBEAEA; }}
+  [data-testid="stMetric"] {{ background:var(--superficie);
+    border:1px solid var(--borda); border-radius:var(--raio-cartao);
+    padding:16px; box-shadow:var(--sombra); height:100%; }}
+  [data-testid="stMetricLabel"] {{ color:var(--suave);
+    font-weight:600; font-size:.88rem; }}
+  [data-testid="stMetricLabel"] p {{ overflow-wrap:anywhere; }}
+  [data-testid="stMetricValue"] {{
+    font-size:clamp(1.05rem,4.6vw,1.6rem); font-weight:800;
+    overflow-wrap:anywhere; }}
+  div[data-testid="stVerticalBlockBorderWrapper"] {{
+    border-radius:var(--raio-cartao) !important;
+    border-color:var(--borda) !important;
+    background:var(--superficie); box-shadow:var(--sombra); }}
+  div[data-testid="stForm"], div[data-testid="stExpander"] {{
+    border-radius:var(--raio-cartao); background:var(--superficie);
+    border:1px solid var(--borda); }}
+  div[data-testid="stExpander"] summary {{ min-height:48px;
+    display:flex; align-items:center; padding:8px 16px; }}
+  div[data-testid="stAlert"] {{ border-radius:16px;
+    padding:14px 16px; }}
+
+  /* ===== Botões: alvo grande, largura total, retorno imediato ===== */
+  .stButton > button, .stDownloadButton > button,
+  div[data-testid="stFormSubmitButton"] > button {{
+    width:100%; min-height:52px; border-radius:var(--raio-controle);
+    font-weight:700; font-size:1rem; white-space:normal;
+    height:auto; line-height:1.35; padding:12px 16px;
+    transition:filter .15s ease, transform .1s ease;
+    -webkit-tap-highlight-color:transparent; }}
+  .stButton > button:hover,
+  .stDownloadButton > button:hover {{ filter:brightness(1.06); }}
+  .stButton > button:active,
+  .stDownloadButton > button:active,
+  div[data-testid="stFormSubmitButton"] > button:active {{
+    transform:scale(.985); }}
+  /* Linhas clicáveis: texto à esquerda, alvo confortável. */
+  [class*="st-key-drill_"] .stButton > button,
+  div[class*="st-key-drill_"] button {{
+    text-align:left; justify-content:flex-start;
+    white-space:normal; height:auto; min-height:52px;
+    padding:14px 16px; line-height:1.45;
+    background:var(--superficie); border:1px solid var(--borda);
+    border-radius:16px; box-shadow:var(--sombra); }}
+
+  /* ===== Formulários: uma coluna, rótulo acima, sem zoom ===== */
+  input, select, textarea {{ font-size:16px !important; }}
+  div[data-testid="stTextInput"] input,
+  div[data-testid="stNumberInput"] input,
+  div[data-testid="stDateInput"] input,
+  div[data-baseweb="select"] > div {{ min-height:52px;
+    border-radius:var(--raio-controle) !important; }}
+  div[data-baseweb="input"], div[data-baseweb="select"] > div,
+  div[data-baseweb="textarea"] {{
+    background:var(--superficie) !important;
+    border-color:var(--borda) !important;
+    border-radius:var(--raio-controle) !important; }}
+  div[data-baseweb="input"] input,
+  div[data-baseweb="textarea"] textarea,
+  div[data-baseweb="select"] * {{ color:var(--texto) !important; }}
+  label, [data-testid="stWidgetLabel"] p,
+  [data-testid="stCaptionContainer"],
+  [data-testid="stCaptionContainer"] p,
+  div[data-testid="stExpander"] summary p {{
+    color:var(--texto) !important; }}
+  [data-testid="stWidgetLabel"] p {{ font-weight:600;
+    font-size:.92rem; }}
+  div[data-testid="stToggle"] label,
+  div[data-testid="stCheckbox"] label,
+  div[data-testid="stRadio"] label {{ min-height:48px;
+    display:flex; align-items:center; }}
+  div[data-testid="stSlider"] {{ padding:12px 4px; }}
+
+  /* ===== Listas compactas agrupadas (padrão bancário) =====
+     Um cartão só por lista, divisórias finas, nome à esquerda,
+     valor à direita com números tabulares, detalhe em segunda
+     linha legível. Linha de ~56px em vez de botão gigante +
+     legenda (~110px): lê com precisão e ocupa metade. */
+  .lista-compacta {{ background:var(--superficie);
+    border:1px solid var(--borda); border-radius:16px;
+    padding:2px 14px; margin:6px 0 12px; }}
+  .linha-c {{ display:flex; justify-content:space-between;
+    align-items:center; gap:12px; min-height:52px;
+    padding:8px 0; border-bottom:1px solid var(--borda); }}
+  .linha-c:last-child {{ border-bottom:none; }}
+  .linha-c .info {{ min-width:0; flex:1 1 auto; }}
+  .linha-c .titulo {{ font-weight:700; font-size:.96rem;
+    line-height:1.3; white-space:nowrap; overflow:hidden;
+    text-overflow:ellipsis; }}
+  .linha-c .detalhe {{ color:var(--suave); font-size:.82rem;
+    line-height:1.35; white-space:nowrap; overflow:hidden;
+    text-overflow:ellipsis; }}
+  .linha-c .valor {{ font-weight:800; font-size:.98rem;
+    white-space:nowrap; text-align:right;
+    font-variant-numeric:tabular-nums; }}
+  .linha-c .valor.negativo {{ color:#B91C1C; }}
+  .linha-c .valor.positivo {{ color:#0F766E; }}
+  .linha-c .valor.alerta {{ color:#B45309; }}
+  .linha-c.forte .titulo, .linha-c.forte .valor {{
+    font-size:1.02rem; }}
+  /* Linha clicável: HTML compacto + chevron de 48px. */
+  [class*="st-key-linha_clicavel_"] {{ margin:0; }}
+  [class*="st-key-linha_clicavel_"]
+    div[data-testid="stHorizontalBlock"] {{
+    flex-wrap:nowrap !important; gap:4px !important;
+    align-items:center; border-bottom:1px solid var(--borda);
+    padding:2px 0; }}
+  [class*="st-key-linha_clicavel_"]
+    div[data-testid="stHorizontalBlock"]
+    > div[data-testid="stColumn"]:first-child {{
+    flex:1 1 auto !important; min-width:0 !important; }}
+  [class*="st-key-linha_clicavel_"]
+    div[data-testid="stHorizontalBlock"]
+    > div[data-testid="stColumn"]:last-child {{
+    flex:0 0 48px !important; min-width:48px !important; }}
+  [class*="st-key-linha_clicavel_"] .stButton > button {{
+    min-height:48px; padding:4px 0; font-size:1.3rem;
+    background:transparent; border:none; color:var(--suave);
+    box-shadow:none; }}
+  .vencimento, .linha-analise {{ display:flex;
+    justify-content:space-between; align-items:center; gap:12px;
+    min-width:0; background:var(--superficie); color:var(--texto);
+    border-bottom:1px solid var(--borda);
+    padding:8px 2px; min-height:52px; }}
+  .vencimento > div, .linha-analise > div {{ min-width:0;
+    overflow:hidden; text-overflow:ellipsis; }}
+  .vencimento .quando, .linha-analise .quando {{
+    color:var(--suave); font-size:.82rem; }}
+  .barra-fundo {{ background:var(--trilho); border-radius:999px;
+    height:10px; overflow:hidden; margin:8px 0 4px; }}
+  .barra-preenchimento {{ height:100%; border-radius:999px;
+    background:{"#2DD4BF" if escuro else "#0F766E"}; }}
+  .barra-preenchimento.atencao {{ background:#B45309; }}
+  .barra-preenchimento.estourado {{ background:#B91C1C; }}
+  .selo {{ display:inline-block; padding:3px 10px;
+    border-radius:999px; font-size:.78rem; font-weight:700; }}
+  .selo-negativada {{ background:#FEE2E2; color:#7F1D1D; }}
+  .selo-negociacao {{ background:#FEF3C7; color:#78350F; }}
+  .selo-acordada {{ background:#DBEAFE; color:#1E3A8A; }}
+  .selo-quitada {{ background:#DCFCE7; color:#14532D; }}
+
+  /* ===== Tabelas e gráficos ===== */
+  div[data-testid="stDataFrame"], div[data-testid="stTable"] {{
+    overflow-x:auto; -webkit-overflow-scrolling:touch;
+    border:1px solid var(--borda);
+    border-radius:var(--raio-cartao); background:var(--superficie);
+    font-size:.92rem; }}
+  div[data-testid="stVegaLiteChart"],
+  div[data-testid="stArrowVegaLiteChart"],
+  div[data-testid="stPlotlyChart"] {{ max-width:100%;
+    overflow-x:auto; }}
+
+  /* ===== Mobile: iPhone 13, 390px de largura CSS ===== */
+  @media (max-width:480px) {{
+    .block-container {{ max-width:100%;
+      padding:calc(10px + env(safe-area-inset-top)) var(--margem-dir)
+              calc(112px + env(safe-area-inset-bottom)) var(--margem); }}
+    h1 {{ font-size:1.45rem !important; }}
+    h2 {{ font-size:1.22rem !important; margin-top:28px !important; }}
+    .cartao-saldo {{ padding:22px 20px; border-radius:22px; }}
+    .cartao-saldo .valor {{ font-size:2.25rem; }}
+    /* Colunas viram grade de 2 no máximo: nunca espreme valor. */
+    div[data-testid="stHorizontalBlock"] {{ flex-wrap:wrap;
+      gap:12px; }}
+    div[data-testid="stHorizontalBlock"]
+      > div[data-testid="stColumn"] {{
+      flex:1 1 calc(50% - 6px) !important;
+      min-width:min(150px,100%); }}
+    /* Navegação principal fixa na base, ao alcance do polegar,
+       acima do home indicator, com vidro fosco. */
+    .st-key-nav_principal {{ position:fixed; left:0; right:0;
+      bottom:0; z-index:80; background:var(--vidro);
+      backdrop-filter:blur(16px);
+      -webkit-backdrop-filter:blur(16px);
+      border-top:1px solid var(--borda);
+      padding:8px var(--margem-dir)
+              calc(8px + env(safe-area-inset-bottom)) var(--margem); }}
+    .st-key-nav_principal div[data-testid="stSegmentedControl"] {{
+      margin:0; }}
+    .st-key-nav_principal div[data-testid="stSegmentedControl"]
+      > div {{ padding:2px 2px 4px; }}
+    div[data-testid="stSegmentedControl"] button {{
+      padding:10px 16px; font-size:.95rem; }}
+    [data-testid="stMetric"] {{ padding:14px; }} }}
+
+  /* ===== Acessibilidade ===== */
+  button:focus-visible, input:focus-visible,
+  select:focus-visible, textarea:focus-visible,
+  [tabindex]:focus-visible {{
+    outline:3px solid var(--primaria-viva) !important;
+    outline-offset:2px; }}
+  @media (prefers-reduced-motion:reduce) {{
+    * {{ transition:none !important; animation:none !important; }} }}
+</style>
+"""
+
+
+CSS = css_tema(False)
+
+
+def flash(mensagem):
+    """Guarda feedback para exibir após o rerun (não some na tela)."""
+    st.session_state["flash"] = mensagem
+
+
+def _mostrar_icone(largura=72):
+    if os.path.exists(ICONE_PATH):
+        st.image(ICONE_PATH, width=largura)
+
+
+def exigir_senha():
+    """Porta de entrada: hash forte, bloqueio progressivo global e
+    sessão com expiração por inatividade (30min) e teto de 12h."""
+    if not senha_configurada():
+        return True
+    agora = time.time()
+    if st.session_state.get("autenticado"):
+        inicio = st.session_state.get("autenticado_em", agora)
+        ultima = st.session_state.get("ultima_atividade", agora)
+        if (agora - ultima <= SESSAO_INATIVIDADE_SEGUNDOS
+                and agora - inicio <= SESSAO_MAXIMA_SEGUNDOS):
+            st.session_state["ultima_atividade"] = agora
+            return True
+        for chave in ("autenticado", "autenticado_em", "ultima_atividade",
+                      "reautenticado_ate"):
+            st.session_state.pop(chave, None)
+        st.info("Sessão expirada por inatividade. Entre de novo.")
+    _mostrar_icone(96)
+    st.title("Minhas Despesas")
+    espera = _segundos_bloqueio(agora)
+    if espera > 0:
+        st.error(f"Muitas tentativas. Aguarde {int(espera) + 1} segundo(s) "
+                 "e tente de novo.")
+        return False
+    with st.form("form_login"):
+        entrada = st.text_input("Senha de acesso", type="password")
+        entrar = st.form_submit_button("Entrar", type="primary",
+                                       width="stretch")
+    if entrar:
+        if verificar_senha(entrada):
+            _registrar_sucesso_senha()
+            st.session_state["autenticado"] = True
+            st.session_state["autenticado_em"] = agora
+            st.session_state["ultima_atividade"] = agora
+            registrar_auditoria("login_sucesso", "")
+            st.rerun()
+        else:
+            atraso = _registrar_falha_senha(agora)
+            registrar_auditoria("login_falha",
+                                f"falhas={_TENTATIVAS_SENHA['falhas']}")
+            st.error("Senha incorreta."
+                     + (f" Aguarde {int(atraso)} segundo(s) para tentar "
+                        "de novo." if atraso >= 2 else ""))
+    return False
+
+
+def exigir_reautenticacao(acao, sufixo=""):
+    """Reautenticação para ação sensível (exportar, apagar em massa,
+    excluir dívida, purgar lixeira). Vale por 5 minutos.
+
+    Sem senha configurada não há o que conferir: libera com aviso,
+    porque a proteção é só o app privado.
+    """
+    if not senha_configurada():
+        st.caption("Sem senha do app configurada, esta ação não pede "
+                   "reautenticação. Configure APP_PASSWORD_HASH nos "
+                   "secrets para fechar essa camada.")
+        return True
+    if time.time() < st.session_state.get("reautenticado_ate", 0):
+        return True
+    st.caption(f"Confirme sua senha para: {acao}.")
+    entrada = st.text_input("Senha de acesso", type="password",
+                            key=f"reauth_{acao}_{sufixo}")
+    if st.button("Confirmar senha", key=f"reauth_btn_{acao}_{sufixo}",
+                 width="stretch"):
+        if _segundos_bloqueio() > 0:
+            st.error("Muitas tentativas. Aguarde e tente de novo.")
+        elif verificar_senha(entrada):
+            _registrar_sucesso_senha()
+            st.session_state["reautenticado_ate"] = (
+                time.time() + REAUTENTICACAO_VALIDADE_SEGUNDOS)
+            registrar_auditoria("reautenticacao", acao)
+            st.rerun()
+        else:
+            _registrar_falha_senha()
+            registrar_auditoria("login_falha", "reautenticacao")
+            st.error("Senha incorreta.")
+    return False
+
+
+def seletor_mes():
+    hoje = date.today()
+    # Histórico importado pode começar anos atrás (ex.: 2025):
+    # a faixa acompanha a data atual, sem prender em 2026-2030.
+    anos = list(range(hoje.year - 6, hoje.year + 6))
+    col_ano, col_mes = st.columns(2)
+    ano = col_ano.selectbox("Ano", anos, index=anos.index(hoje.year),
+                            key="seletor_ano")
+    mes = col_mes.selectbox(
+        "Mês", list(range(1, 13)),
+        index=hoje.month - 1, key="seletor_mes",
+        format_func=lambda m: MESES_PT[m - 1].capitalize())
+    return ano, mes
+
+
+def do_mes(lancamentos, ano, mes):
+    prefixo = f"{ano:04d}-{mes:02d}"
+    return [l for l in lancamentos if str(l["data"])[:7] == prefixo]
+
+
+def soma(lancamentos, tipo):
+    return sum(float(l["valor"]) for l in lancamentos if l["tipo"] == tipo)
+
+
+
+# ---- "Ver de onde vem": composição clicável dos cartões ----
+
+def _botao_detalhe(coluna, rotulo, chave):
+    """Botão que abre/fecha o detalhamento de um cartão."""
+    aberto = st.session_state.get("detalhe_dashboard") == chave
+    if coluna.button("Fechar detalhe" if aberto else rotulo,
+                     key=f"detalhe_btn_{chave}", width="stretch"):
+        st.session_state["detalhe_dashboard"] = (
+            None if aberto else chave)
+        st.rerun()
+
+
+def _linha_composicao(titulo, detalhe, valor_txt, forte=False):
+    peso = "strong" if forte else "span"
+    st.markdown(
+        f"""<div class="linha-analise">
+              <div><{peso}>{html.escape(titulo)}</{peso}>
+              {('<br><span class="quando">'
+                + html.escape(detalhe) + '</span>') if detalhe else ''}
+              </div>
+              <div><strong>{html.escape(valor_txt)}</strong></div>
+            </div>""", unsafe_allow_html=True)
+
+
+def _html_linha_compacta(titulo, detalhe, valor_txt, forte=False,
+                         classe_valor="", barra=None):
+    """Uma linha compacta: título, detalhe, valor à direita."""
+    classe = "linha-c forte" if forte else "linha-c"
+    detalhe_html = (f'<div class="detalhe">'
+                    f'{html.escape(str(detalhe))}</div>'
+                    if detalhe else "")
+    barra_html = ""
+    if barra is not None:
+        pct = max(0.0, min(float(barra), 1.0)) * 100
+        cor = ("estourado" if float(barra) > 1 else
+               "atencao" if float(barra) >= 0.8 else "")
+        barra_html = (
+            '<div class="barra-fundo"><div class="barra-'
+            f'preenchimento {cor}" style="width:{pct:.0f}%">'
+            "</div></div>")
+    return (
+        f'<div class="{classe}"><div class="info">'
+        f'<div class="titulo">{html.escape(str(titulo))}</div>'
+        f'{detalhe_html}{barra_html}</div>'
+        f'<div class="valor {classe_valor}">'
+        f'{html.escape(str(valor_txt))}</div></div>')
+
+
+def _lista_compacta(linhas):
+    """Lista inteira num bloco só: cartão agrupado, divisórias.
+
+    linhas: dicts {titulo, detalhe, valor, forte, classe_valor}.
+    Um único elemento HTML em vez de um cartão por item:
+    metade da altura e bem menos custo de renderização.
+    """
+    if not linhas:
+        return
+    corpo = "".join(
+        _html_linha_compacta(l["titulo"], l.get("detalhe", ""),
+                             l["valor"], l.get("forte", False),
+                             l.get("classe_valor", ""),
+                             l.get("barra"))
+        for l in linhas)
+    st.markdown(f'<div class="lista-compacta">{corpo}</div>',
+                unsafe_allow_html=True)
+
+
+def _linha_clicavel(titulo, detalhe, valor_txt, key,
+                    classe_valor=""):
+    """Linha compacta clicável (chevron de 48px). True se tocou.
+
+    Substitui o botão gigante de largura total com nome
+    centralizado e legenda embaixo: nome à esquerda em peso
+    forte, valor à direita tabular, detalhe legível abaixo.
+    """
+    chave_limpa = re.sub(r"[^A-Za-z0-9_]", "_", str(key))[:80]
+    with st.container(key=f"linha_clicavel_{chave_limpa}"):
+        col_info, col_seta = st.columns([6, 1])
+        col_info.markdown(
+            _html_linha_compacta(titulo, detalhe, valor_txt,
+                                 classe_valor=classe_valor),
+            unsafe_allow_html=True)
+        return col_seta.button(
+            "›", key=key, width="stretch",
+            help=f"Abrir detalhe de {titulo}")
+
+
+def _painel_preguicoso(rotulo, chave):
+    """Botão que abre/fecha um painel só renderizando aberto.
+
+    Expander do Streamlit renderiza o conteúdo mesmo fechado:
+    com dezenas de cartões/formulários, cada clique pagava por
+    tudo. Aqui o conteúdo só existe quando aberto.
+    """
+    aberto = bool(st.session_state.get(chave))
+    if st.button(("Fechar · " if aberto else "") + rotulo,
+                 key=f"painel_{chave}", width="stretch"):
+        st.session_state[chave] = not aberto
+        st.rerun()
+    return aberto
+
+
+def _ir_para_aba_banco():
+    """Callback: leva direto para renomear na seção Banco."""
+    st.session_state["navegacao_principal"] = "Banco"
+
+
+def _aviso_bancos_sem_nome(saldos=None, chave="geral"):
+    """Aviso + caminho direto para nomear banco ainda genérico.
+
+    Mostra a pista das contas (rótulo mascarado e tipo, sem
+    valor) para o dono saber qual conexão é qual, e botão que
+    abre a seção Banco, onde "Nome deste banco" renomeia uma vez
+    e vale em todas as telas, sem ressincronizar.
+    """
+    sem_nome = bancos_sem_nome(saldos)
+    if not sem_nome:
+        return False
+    linhas = "; ".join(
+        texto_md(o["rotulo"]) for o in sem_nome)
+    st.warning(
+        "Banco ainda sem nome: a conexão não trouxe o nome da "
+        f"instituição ({linhas}). Dê o nome uma vez em "
+        "“Nome deste banco”, na seção Banco: ele passa a aparecer "
+        "aqui e em todas as telas, sem ressincronizar. Na "
+        "próxima sincronização, se a instituição vier na API "
+        "(COMPE/nome da conta), o nome entra sozinho.")
+    st.button("Nomear bancos na seção Banco",
+              key=f"nomear_bancos_{chave}",
+              on_click=_ir_para_aba_banco, width="stretch")
+    return True
+
+
+def _composicao_disponivel(comp, mostra):
+    st.markdown("#### Contas que somam o disponível")
+    if not comp["dentro"]:
+        st.info("Nenhuma conta marcada como saldo disponível. "
+                "Confira a classificação na seção Banco.")
+    for linha in comp["dentro"]:
+        detalhe = linha["classe_rotulo"]
+        if linha["cheque_especial"]:
+            detalhe += (" · o saldo real já entra na conta "
+                        "(negativo reduz o disponível) e não "
+                        "vira dívida")
+        _linha_composicao(
+            f"{linha['banco']} · {linha['rotulo']}",
+            detalhe, mostra(linha["saldo"]))
+    _linha_composicao("Disponível nos bancos", "soma das contas "
+                      "acima", mostra(comp["disponivel"]),
+                      forte=True)
+    if comp["fora"]:
+        st.markdown("#### Fora do saldo livre (não soma)")
+        for linha in comp["fora"]:
+            motivo = linha["motivo"] or linha["classe_rotulo"]
+            _linha_composicao(
+                f"{linha['banco']} · {linha['rotulo']}",
+                f"{linha['classe_rotulo']} · {motivo}",
+                mostra(linha["saldo"]))
+        st.caption("Esses valores existem nas contas, mas não são "
+                   "dinheiro livre: ficam fora do disponível. "
+                   "Marcação na seção Banco.")
+
+
+def _composicao_reservado(comp, mostra):
+    st.markdown("#### Reservas ativas que somam o reservado")
+    if not comp["reservas"]:
+        st.info("Nenhuma reserva ativa. Cadastre na seção Reservas "
+                "o dinheiro que já tem destino.")
+    for linha in comp["reservas"]:
+        detalhes = []
+        if linha["banco"]:
+            detalhes.append(f"guardado em {linha['banco']}")
+        if linha["data_prevista"]:
+            detalhes.append(
+                "uso previsto em " + date.fromisoformat(
+                    str(linha["data_prevista"])[:10]
+                ).strftime("%d/%m/%Y"))
+        _linha_composicao(
+            mascarar_documentos(str(linha["nome"])),
+            " · ".join(detalhes), mostra(linha["valor"]))
+    _linha_composicao("Reservado (já tem destino)",
+                      "soma das reservas ativas acima",
+                      mostra(comp["reservado"]), forte=True)
+
+
+def _painel_detalhe_saldo(chave, comp, mostra, quando):
+    """Painel abaixo dos cartões com a composição pedida."""
+    with st.container(border=True):
+        if chave == "disponivel":
+            st.markdown("### De onde vem o disponível")
+            _composicao_disponivel(comp, mostra)
+        elif chave == "reservado":
+            st.markdown("### De onde vem o reservado")
+            _composicao_reservado(comp, mostra)
+        elif chave == "livre":
+            st.markdown("### De onde vem o saldo livre")
+            _linha_composicao(
+                "Disponível nos bancos", "",
+                mostra(comp["disponivel"]))
+            _linha_composicao(
+                "Menos: reservado (já tem destino)", "",
+                "− " + mostra(comp["reservado"]))
+            _linha_composicao(
+                "Saldo livre", "disponível − reservado = livre",
+                mostra(comp["livre"]), forte=True)
+            st.caption("É este número que pode ser gasto sem "
+                       "mexer no dinheiro que já tem destino.")
+            _composicao_disponivel(comp, mostra)
+            _composicao_reservado(comp, mostra)
+        if any(_eh_nome_generico_banco(linha.get("banco"))
+               for linha in comp["dentro"] + comp["fora"]) or any(
+                _eh_nome_generico_banco(linha.get("banco"))
+                for linha in comp["reservas"]):
+            st.caption(
+                "Banco sem nome aparece com a conta ao lado para "
+                "identificar. Nomeie uma vez em “Nome deste "
+                "banco”, na seção Banco, e o nome vale em todas as "
+                "telas.")
+        st.caption(f"Saldos da última sincronização ({quando}). "
+                   "Os valores acima fecham com os cartões.")
+        if st.button("Fechar", key=f"detalhe_fechar_{chave}",
+                     width="stretch"):
+            st.session_state["detalhe_dashboard"] = None
+            st.rerun()
+
+
+def _chave_conta_detalhe(conta):
+    return hashlib.sha1(
+        f"{conta.get('indice')}|{conta['banco']}|{conta['rotulo']}"
+        f"|{conta.get('hash') or ''}".encode("utf-8")
+    ).hexdigest()[:16]
+
+
+def _lancamentos_da_conta(lancamentos, conta):
+    """Lançamentos da conta pelo banco (nome atual ou original)."""
+    nomes = {conta["banco"], conta.get("banco_original") or ""}
+    itens = [l for l in (lancamentos or [])
+             if (l.get("conta") or "") == conta["rotulo"]
+             and (l.get("banco") or "") in nomes]
+    return sorted(itens, key=lambda l: str(l["data"]),
+                  reverse=True)
+
+
+def _detalhe_conta_ultimos(conta, lancamentos, mostra, prefixo):
+    """Detalhe de uma conta: classificação e lançamentos dela."""
+    with st.container(border=True):
+        st.markdown(
+            f"### {texto_md(conta['banco'])} · "
+            f"{texto_md(conta['rotulo'])}")
+        _linha_composicao(
+            "Saldo mais recente",
+            f"{conta['tipo_rotulo']} · {conta['classe_rotulo']}"
+            + (f" · {conta['motivo']}" if conta["motivo"] else "")
+            + " · "
+            + ("entra no disponível"
+               if conta["entra_no_disponivel"]
+               else "fora do disponível, não soma no saldo livre")
+            + f" · última sincronização "
+              f"{_formatar_quando(conta.get('quando'))}",
+            mostra(conta["saldo"]), forte=True)
+        if conta.get("limite") is not None:
+            st.caption(
+                f"Limite do cartão: {mostra(conta['limite'])}"
+                + (f" · limite disponível "
+                   f"{mostra(conta['limite_disponivel'])}"
+                   if conta.get("limite_disponivel") is not None
+                   else "")
+                + ". Limite não é dinheiro guardado.")
+        if prefixo == "banco":
+            st.caption("Para mudar a classificação, use “Esta "
+                       "conta é” no cartão deste banco, abaixo "
+                       "nesta seção.")
+        else:
+            st.button("Ver classificação na seção Banco",
+                      key=f"ultimos_ir_banco_{prefixo}",
+                      on_click=_ir_para_aba_banco,
+                      width="stretch")
+        itens = _lancamentos_da_conta(lancamentos, conta)
+        st.markdown("#### Lançamentos desta conta")
+        if not itens:
+            st.info("Nenhum lançamento importado desta conta "
+                    "ainda. Sincronize na seção Banco.")
+        else:
+            entradas = sum(float(l["valor"]) for l in itens
+                           if l["tipo"] == "receita")
+            saidas = sum(float(l["valor"]) for l in itens
+                         if l["tipo"] == "despesa")
+            st.caption(
+                f"{len(itens)} lançamento(s) importado(s) · "
+                f"entradas {mostra(entradas)} · saídas "
+                f"{mostra(saidas)}. Mostrando os mais recentes.")
+            for lanc in itens[:50]:
+                data_fmt = date.fromisoformat(
+                    str(lanc["data"])[:10]).strftime("%d/%m/%Y")
+                sinal = "+" if lanc["tipo"] == "receita" else "-"
+                _linha_composicao(
+                    mascarar_documentos(str(lanc["descricao"])),
+                    f"{data_fmt} · {lanc['categoria']}",
+                    f"{sinal} {mostra(float(lanc['valor']))}")
+            if len(itens) > 50:
+                st.caption(f"Mostrando 50 de {len(itens)} "
+                           "lançamentos desta conta.")
+        if st.button("Voltar para os últimos valores",
+                     key=f"ultimos_voltar_{prefixo}",
+                     width="stretch"):
+            st.session_state.pop(f"conta_detalhe_{prefixo}", None)
+            st.rerun()
+
+
+def _painel_ultimos_valores(lancamentos, mostra, prefixo,
+                            banco_filtro=None, titulo=None):
+    """Individuais primeiro, agregados depois, sem clicar antes.
+
+    Saldo mais recente de cada conta (última sincronização) e,
+    em seguida, os agregados fechando com os cartões. Cada
+    conta é clicável para o detalhe dela.
+    """
+    saldos = carregar_saldos_bancos()
+    reservas, _origem = listar_reservas()
+    dados = ultimos_valores_disponiveis(
+        saldos, reservas=reservas, banco_filtro=banco_filtro)
+    st.markdown(f"### {titulo or 'Últimos valores disponíveis'}")
+    if not dados["tem_saldos"]:
+        st.info("Nenhum saldo sincronizado ainda. Sincronize os "
+                "bancos na seção Banco para ver o último valor "
+                "de cada conta aqui.")
+        return dados
+    st.caption(
+        "Saldo mais recente de cada conta, da última "
+        "sincronização de cada banco. Isto é o valor de agora, "
+        "não a movimentação de um período. Toque numa conta "
+        "para ver os lançamentos e a classificação dela.")
+    chave_estado = f"conta_detalhe_{prefixo}"
+    aberta = st.session_state.get(chave_estado)
+    for grupo, contas in (("Entram no disponível", dados["dentro"]),
+                          ("Fora do disponível", dados["fora"])):
+        if not contas:
+            continue
+        st.markdown(f"#### {grupo}")
+        for indice, conta in enumerate(contas):
+            chave = _chave_conta_detalhe(conta)
+            detalhe = (
+                f"{conta['tipo_rotulo']} · "
+                f"{conta['classe_rotulo']}"
+                + (f" · {conta['motivo']}"
+                   if conta["motivo"] else "")
+                + " · "
+                + ("entra no disponível"
+                   if conta["entra_no_disponivel"]
+                   else "não entra no disponível")
+                + " · sincronizado em "
+                + _formatar_quando(conta.get("quando")))
+            if _linha_clicavel(
+                    f"{conta['banco']} · {conta['rotulo']}",
+                    detalhe, mostra(conta["saldo"]),
+                    key=f"ultimos_{prefixo}_{indice}_{chave}",
+                    classe_valor=("negativo"
+                                  if conta["saldo"] < 0 else "")):
+                st.session_state[chave_estado] = (
+                    None if aberta == chave else chave)
+                st.rerun()
+            if aberta == chave:
+                _detalhe_conta_ultimos(conta, lancamentos,
+                                       mostra, prefixo)
+    agregados = dados["agregados"]
+    st.markdown("#### Agregados")
+    rotulo_disp = ("Total disponível neste banco"
+                   if banco_filtro
+                   else "Total disponível nos bancos")
+    linhas_agregados = [{
+        "titulo": rotulo_disp,
+        "detalhe": "soma das contas que entram, acima",
+        "valor": mostra(agregados["disponivel"]), "forte": True,
+        "classe_valor": ("negativo"
+                         if agregados["disponivel"] < 0 else "")}]
+    if dados["fora"]:
+        linhas_agregados.append({
+            "titulo": "Total fora do disponível",
+            "detalhe": "não soma no saldo livre · "
+                       + "; ".join(agregados["motivos_fora"]),
+            "valor": mostra(agregados["fora_total"]),
+            "forte": True})
+    if agregados["reservado"] is not None:
+        sufixo = " (todos os bancos)" if banco_filtro else ""
+        linhas_agregados.append({
+            "titulo": f"Reservado (já tem destino){sufixo}",
+            "detalhe": "reservas ativas, fora do saldo livre",
+            "valor": mostra(agregados["reservado"]),
+            "forte": True})
+        if agregados["livre"] is not None:
+            linhas_agregados.append({
+                "titulo": f"Saldo livre{sufixo}",
+                "detalhe": "disponível nos bancos − reservado "
+                           "= livre",
+                "valor": mostra(agregados["livre"]),
+                "forte": True,
+                "classe_valor": ("negativo"
+                                 if agregados["livre"] < 0
+                                 else "positivo")})
+    _lista_compacta(linhas_agregados)
+    return dados
+
+
+def _painel_detalhe_mes(chave, do_periodo, mostra, ano, mes):
+    """Composição de Receitas/Despesas/Investimento do mês."""
+    tipos = {"receitas": "receita", "despesas": "despesa",
+             "investimento": "investimento"}
+    rotulos = {"receitas": "Receitas", "despesas": "Despesas",
+               "investimento": "Investimento"}
+    tipo = tipos[chave]
+    itens = sorted(
+        (l for l in do_periodo if l["tipo"] == tipo),
+        key=lambda l: str(l["data"]))
+    total = round(sum(float(l["valor"]) for l in itens), 2)
+    with st.container(border=True):
+        st.markdown(f"### De onde vêm: {rotulos[chave]} de "
+                    f"{MESES_PT[mes-1]} de {ano}")
+        if not itens:
+            st.info("Nenhum lançamento deste tipo no mês.")
+        for lanc in itens[:100]:
+            data_fmt = date.fromisoformat(
+                str(lanc["data"])[:10]).strftime("%d/%m/%Y")
+            origem = " · ".join(x for x in (
+                str(lanc.get("banco") or ""),
+                str(lanc.get("conta") or "")) if x)
+            _linha_composicao(
+                mascarar_documentos(str(lanc["descricao"])),
+                f"{data_fmt} · {lanc['categoria']}"
+                + (f" · {origem}" if origem else ""),
+                mostra(float(lanc["valor"])))
+        if len(itens) > 100:
+            st.caption(f"Mostrando 100 de {len(itens)} "
+                       "lançamentos; o total abaixo é de todos.")
+        _linha_composicao(rotulos[chave] + " do mês",
+                          f"soma de {len(itens)} lançamento(s)",
+                          mostra(total), forte=True)
+        st.caption("Transferências entre suas contas ficam fora, "
+                   "como no cartão.")
+        if st.button("Fechar", key=f"detalhe_fechar_{chave}",
+                     width="stretch"):
+            st.session_state["detalhe_dashboard"] = None
+            st.rerun()
+
+
+def _detalhe_bolso(ciclo, bolso, mostra, prefixo):
+    """Lista clicável de um bolso: compromissos e já saiu."""
+    chave_estado = f"bolso_aberto_{prefixo}"
+    with st.container(border=True):
+        st.markdown(
+            f"### {bolso['rotulo']} · {MESES_PT[ciclo['mes']-1]} "
+            f"de {ciclo['ano']}")
+        st.caption(
+            "Cada item mostra de qual bolso sai. Compromisso que "
+            "já virou lançamento pago conta uma vez só, no já "
+            "saiu.")
+        for titulo, itens in (
+                ("Comprometido (ainda vai sair)",
+                 bolso["itens_comprometidos"]),
+                ("Já saiu (lançamentos pagos)",
+                 bolso["itens_saiu"])):
+            st.markdown(f"#### {titulo}")
+            if not itens:
+                st.info("Nada aqui neste bolso e ciclo.")
+            for item in itens[:100]:
+                data_fmt = date.fromisoformat(
+                    item["data"]).strftime("%d/%m/%Y")
+                detalhe = " · ".join(x for x in (
+                    data_fmt, item["origem"], item.get("detalhe"),
+                    f"sai do {bolso['rotulo']}") if x)
+                _linha_composicao(
+                    mascarar_documentos(item["nome"]), detalhe,
+                    mostra(item["valor"]))
+            if len(itens) > 100:
+                st.caption(f"Mostrando 100 de {len(itens)} itens; "
+                           "o total abaixo é de todos.")
+        if bolso["itens_ja_saiu"]:
+            st.caption(
+                "Compromissos já pagos neste bolso: "
+                + "; ".join(
+                    f"{mascarar_documentos(c['nome'])} "
+                    f"({mostra(c['valor'])})"
+                    for c in bolso["itens_ja_saiu"])
+                + ". Contam no já saiu, não de novo no "
+                  "comprometido.")
+        _linha_composicao(
+            "Sobra do bolso",
+            f"entra {mostra(bolso['entra'])} − comprometido "
+            f"{mostra(bolso['comprometido'])} − já saiu "
+            f"{mostra(bolso['saiu'])}",
+            mostra(bolso["sobra"]), forte=True)
+        if st.button("Voltar para os dois bolsos",
+                     key=f"bolso_voltar_{prefixo}_"
+                         f"{ciclo['ano']}_{ciclo['mes']}_"
+                         f"{bolso['chave']}",
+                     width="stretch"):
+            st.session_state.pop(chave_estado, None)
+            st.rerun()
+
+
+def _painel_bolsos(lancamentos, ano, mes, mostra, prefixo,
+                   com_projecao=False):
+    """Dois bolsos: individuais primeiro, agregado depois.
+
+    Ciclo do mês selecionado e o próximo. Sem líquido e
+    adiantamento configurados, ensina a configurar em vez de
+    inventar número. Não mexe no saldo livre bancário.
+    """
+    config = carregar_config()
+    reservas, _o = listar_reservas()
+    dividas, _od = listar_dividas()
+    st.markdown("### Dois bolsos: adiantamento e salário")
+    ciclo_base = ciclo_bolsos(ano, mes, config=config,
+                              lancamentos=lancamentos,
+                              reservas=reservas, dividas=dividas)
+    if not ciclo_base["configurado"]:
+        st.info(
+            "Configure o salário líquido e o adiantamento na "
+            "seção Dados, em “Editar configuração pessoal”, para "
+            "ver os dois bolsos. A regra: o adiantamento cobre "
+            f"vencimentos até o dia {ciclo_base['dia_corte']}; o "
+            "salário, que entra no último dia útil, cobre os "
+            "vencimentos depois disso. Sem esses valores, nenhum "
+            "número é inventado aqui.")
+        return ciclo_base
+    st.caption(
+        f"Regra dos bolsos: adiantamento de "
+        f"{mostra(ciclo_base['adiantamento'])} no dia "
+        f"{ciclo_base['dia_adiantamento']} cobre vencimentos até "
+        f"o dia {ciclo_base['dia_corte']}; salário de "
+        f"{mostra(ciclo_base['salario'])} (líquido menos "
+        "adiantamento) entra no último dia útil e cobre os "
+        "vencimentos depois do corte, até a virada seguinte. "
+        "Cada lançamento conta no bolso do vencimento dele, sem "
+        "descontar misturado dos dois. Isto é planejamento: o "
+        "saldo livre bancário (disponível menos reservas) "
+        "continua sendo outra conta.")
+    chave_estado = f"bolso_aberto_{prefixo}"
+    ciclos = [ciclo_base]
+    ano2, mes2 = (ano + 1, 1) if mes == 12 else (ano, mes + 1)
+    ciclos.append(ciclo_bolsos(ano2, mes2, config=config,
+                               lancamentos=lancamentos,
+                               reservas=reservas, dividas=dividas))
+    for indice_ciclo, ciclo in enumerate(ciclos):
+        rotulo_ciclo = ("Ciclo atual" if indice_ciclo == 0
+                        else "Próximo ciclo")
+        st.markdown(
+            f"#### {rotulo_ciclo} · {MESES_PT[ciclo['mes']-1]} "
+            f"de {ciclo['ano']}")
+        for chave in ("adiantamento", "salario"):
+            bolso = ciclo["bolsos"][chave]
+            data_entrada = date.fromisoformat(
+                bolso["data_entrada"]).strftime("%d/%m/%Y")
+            aberto = (st.session_state.get(chave_estado)
+                      == f"{ciclo['ano']}-{ciclo['mes']}-{chave}")
+            if st.button(
+                    f"{bolso['rotulo']} · entra {data_entrada} · "
+                    f"sobra {mostra(bolso['sobra'])} ›",
+                    key=f"bolso_{prefixo}_{ciclo['ano']}_"
+                        f"{ciclo['mes']}_{chave}",
+                    width="stretch"):
+                st.session_state[chave_estado] = (
+                    None if aberto
+                    else f"{ciclo['ano']}-{ciclo['mes']}-{chave}")
+                st.rerun()
+            _linha_composicao(
+                f"Entra no {bolso['rotulo']}",
+                f"em {data_entrada}", mostra(bolso["entra"]))
+            _linha_composicao(
+                "Comprometido (recorrentes, reservas, dívidas e "
+                "pendentes)",
+                f"vencimentos deste bolso em "
+                f"{MESES_PT[ciclo['mes']-1]}",
+                mostra(bolso["comprometido"]))
+            _linha_composicao(
+                "Já saiu (lançamentos pagos)",
+                "conta neste bolso, sem descontar do outro",
+                mostra(bolso["saiu"]))
+            _linha_composicao(
+                f"Sobra do {bolso['rotulo']}",
+                "entra − comprometido − já saiu",
+                mostra(bolso["sobra"]), forte=True)
+            if bolso["estourado"]:
+                outro = ciclo["bolsos"][
+                    "salario" if chave == "adiantamento"
+                    else "adiantamento"]
+                st.error(
+                    f"O {bolso['rotulo']} estourou: faltam "
+                    f"{mostra(abs(bolso['sobra']))} neste ciclo"
+                    + (f", mesmo com o {outro['rotulo']} sobrando "
+                       f"{mostra(outro['sobra'])}. Um bolso não "
+                       "cobre o outro nesta conta: antecipe, "
+                       "mude o vencimento ou segure gasto deste "
+                       "bolso."
+                       if outro["sobra"] > 0 else "."))
+            if aberto:
+                _detalhe_bolso(ciclo, bolso, mostra, prefixo)
+        agregado = ciclo["agregado"]
+        st.markdown("##### Agregado dos dois bolsos")
+        _linha_composicao(
+            "Entra no mês (líquido)",
+            "adiantamento + salário", mostra(agregado["entra"]),
+            forte=True)
+        _linha_composicao(
+            "Comprometido nos dois bolsos", "",
+            mostra(agregado["comprometido"]), forte=True)
+        _linha_composicao(
+            "Já saiu nos dois bolsos", "",
+            mostra(agregado["saiu"]), forte=True)
+        _linha_composicao(
+            "Sobra do ciclo",
+            "entra − comprometido − já saiu, fechando com os "
+            "dois bolsos acima", mostra(agregado["sobra"]),
+            forte=True)
+        if ciclo["sem_data"]:
+            st.caption(
+                "Fora dos bolsos por não ter data: "
+                + "; ".join(
+                    f"{mascarar_documentos(i['nome'])} "
+                    f"({i['origem']}, {mostra(i['valor'])})"
+                    for i in ciclo["sem_data"])
+                + ". Dê uma data de uso/vencimento para entrar "
+                  "no bolso certo.")
+    if com_projecao:
+        st.markdown("#### Projeção dos próximos meses por bolso")
+        st.caption(
+            "Premissas: líquido e adiantamento da configuração "
+            "todo mês (mês especial quando houver), recorrentes "
+            "e investimento mensal repetindo pela regra do "
+            "corte, reservas e dívidas só no mês do vencimento "
+            "delas, sem gasto variável novo. Último dia útil "
+            "considera fins de semana e feriados nacionais; "
+            "feriado municipal pode deslocar o salário um dia. "
+            "É planejamento, não promessa.")
+        for ciclo in projecao_bolsos(
+                meses=6, config=config, hoje=date(ano, mes, 1),
+                reservas=reservas, dividas=dividas):
+            partes = []
+            for chave in ("adiantamento", "salario"):
+                bolso = ciclo["bolsos"][chave]
+                partes.append(
+                    f"{bolso['rotulo']}: entra "
+                    f"{mostra(bolso['entra'])}, comprometido "
+                    f"{mostra(bolso['comprometido'])}, sobra "
+                    f"{mostra(bolso['sobra'])}")
+            _linha_composicao(
+                f"{MESES_PT[ciclo['mes']-1].capitalize()} de "
+                f"{ciclo['ano']}",
+                " · ".join(partes),
+                mostra(ciclo["agregado"]["sobra"]), forte=True)
+            if ciclo["algum_estourado"]:
+                estourados = ", ".join(
+                    b["rotulo"] for b in ciclo["bolsos"].values()
+                    if b["estourado"])
+                st.warning(
+                    f"Neste mês o {estourados} estoura na "
+                    "projeção, mesmo se o outro bolso sobrar.")
+    return ciclo_base
+
+
+def _painel_saldo_projetado(lancamentos, saldo_livre, mostra):
+    """Saldo projetado: atual, descontos da janela, próximos.
+
+    Junto dos bolsos na Visão. Lista de descontos aplicados é
+    clicável; linha do tempo mostra os próximos descontos por
+    data de abertura de janela, com o projetado após cada um.
+    """
+    config = carregar_config()
+    reservas, _o = listar_reservas()
+    dividas, _od = listar_dividas()
+    resultado = saldo_projetado(
+        saldo_livre, hoje=date.today(), config=config,
+        lancamentos=lancamentos, reservas=reservas,
+        dividas=dividas)
+    st.markdown("### Saldo projetado por janela de vencimento")
+    excecoes_txt = ""
+    for excecao in resultado["excecoes"]:
+        ini = date.fromisoformat(excecao["inicio"]).strftime(
+            "%d/%m/%Y")
+        fim = date.fromisoformat(excecao["fim"]).strftime(
+            "%d/%m/%Y")
+        desde = date.fromisoformat(
+            excecao["inicio_desconto"]).strftime("%d/%m/%Y")
+        excecoes_txt += (
+            f" Exceção configurada: vencimentos de {ini} a {fim} "
+            f"só descontam a partir de {desde}.")
+    st.caption(
+        "Compromisso futuro desconta do projetado na abertura da "
+        f"janela dele, não só no vencimento: vencimento até o "
+        f"dia {resultado['dia_limite']} já desconta desde a "
+        f"virada anterior; depois do dia {resultado['dia_corte']} "
+        "desconta na virada do bolso salário; entre o limite e "
+        "o corte, quando o adiantamento entra."
+        + excecoes_txt
+        + " Reserva ativa já saiu do saldo livre e não desconta "
+          "de novo; já pago já está no saldo bancário; dívida "
+          "automática de saldo negativo já está refletida no "
+          "saldo da conta; fatura automática fica fora do "
+          "disponível e desconta na janela dela.")
+    _linha_composicao(
+        "Saldo atual (saldo livre bancário)",
+        "disponível nos bancos menos reservas ativas",
+        mostra(resultado["saldo_atual"]), forte=True)
+    aberto = bool(st.session_state.get("projetado_aberto"))
+    if st.button(
+            ("Fechar descontos já aplicados" if aberto else
+             "Ver descontos já aplicados "
+             f"({len(resultado['descontos_aplicados'])} "
+             "compromisso(s)) ›"),
+            key="projetado_alternar", width="stretch"):
+        st.session_state["projetado_aberto"] = not aberto
+        st.rerun()
+    _linha_composicao(
+        "Descontos já aplicados",
+        "janela já aberta até hoje",
+        mostra(resultado["total_descontado"]))
+    if aberto:
+        with st.container(border=True):
+            if not resultado["descontos_aplicados"]:
+                st.info("Nenhum desconto aplicado hoje: nenhuma "
+                        "janela de compromisso futuro está "
+                        "aberta.")
+            for item in resultado["descontos_aplicados"][:100]:
+                venc = date.fromisoformat(
+                    item["data"]).strftime("%d/%m/%Y")
+                desde = date.fromisoformat(
+                    item["data_desconto"]).strftime("%d/%m/%Y")
+                _linha_composicao(
+                    mascarar_documentos(item["nome"]),
+                    f"vence {venc} · {item['origem']} · "
+                    f"{item['janela']} · descontando desde "
+                    f"{desde} · sai do "
+                    f"{ROTULOS_BOLSO[item['bolso']]}",
+                    mostra(item["valor"]))
+            if len(resultado["descontos_aplicados"]) > 100:
+                st.caption(
+                    "Mostrando 100 de "
+                    f"{len(resultado['descontos_aplicados'])} "
+                    "descontos; o total é de todos.")
+            if resultado["excluidos"]:
+                st.markdown("#### Fora do desconto, e por quê")
+                for item in resultado["excluidos"][:50]:
+                    _linha_composicao(
+                        mascarar_documentos(item["nome"]),
+                        f"{item['origem']} · {item['motivo']}",
+                        mostra(item["valor"]))
+                if len(resultado["excluidos"]) > 50:
+                    st.caption(
+                        "Mostrando 50 de "
+                        f"{len(resultado['excluidos'])} itens "
+                        "fora do desconto.")
+    _linha_composicao(
+        "Saldo projetado",
+        "saldo atual menos descontos já aplicados",
+        mostra(resultado["saldo_projetado"]), forte=True)
+    if resultado["saldo_projetado"] < 0:
+        st.error(
+            "O saldo projetado está negativo: os compromissos "
+            "das janelas já abertas passam do saldo livre em "
+            f"{mostra(abs(resultado['saldo_projetado']))}.")
+    proximo = resultado["proximo_desconto"]
+    if proximo:
+        data_prox = date.fromisoformat(
+            proximo["data"]).strftime("%d/%m/%Y")
+        vencimentos = sorted({i["data"] for i in proximo["itens"]})
+        faixa = (
+            date.fromisoformat(vencimentos[0]).strftime("%d/%m")
+            + " a "
+            + date.fromisoformat(vencimentos[-1]).strftime(
+                "%d/%m/%Y"))
+        st.markdown("#### Próximos descontos programados")
+        entradas_txt = ""
+        if proximo.get("total_entradas_antes"):
+            entradas_txt = (
+                f" Entradas antes dele: "
+                f"{mostra(proximo['total_entradas_antes'])} "
+                "(adiantamento/salário), já contadas no "
+                "projetado após.")
+        _linha_composicao(
+            f"Próximo desconto em {data_prox}",
+            f"entram {len(proximo['itens'])} compromisso(s) "
+            f"com vencimento de {faixa}; projetado após: "
+            f"{mostra(proximo['saldo_projetado_apos'])}."
+            + entradas_txt,
+            mostra(proximo["total"]), forte=True)
+        for grupo in resultado["proximos_descontos"][:8]:
+            data_grupo = date.fromisoformat(
+                grupo["data"]).strftime("%d/%m/%Y")
+            nomes = "; ".join(
+                f"{mascarar_documentos(i['nome'])} "
+                f"({mostra(i['valor'])}, vence "
+                f"{date.fromisoformat(i['data']).strftime('%d/%m')})"
+                for i in grupo["itens"][:6])
+            if len(grupo["itens"]) > 6:
+                nomes += f"; e mais {len(grupo['itens']) - 6}"
+            entradas_grupo = ""
+            if grupo.get("total_entradas_antes"):
+                entradas_grupo = (
+                    f" · entradas antes: "
+                    f"{mostra(grupo['total_entradas_antes'])}")
+            _linha_composicao(
+                f"Em {data_grupo} desconta",
+                f"{nomes}{entradas_grupo} · projetado após: "
+                f"{mostra(grupo['saldo_projetado_apos'])}",
+                mostra(grupo["total"]))
+        if len(resultado["proximos_descontos"]) > 8:
+            st.caption(
+                "Linha do tempo até "
+                f"{resultado['horizonte_dias']} dias: mostrando "
+                f"8 de {len(resultado['proximos_descontos'])} "
+                "datas de desconto.")
+    else:
+        st.caption(
+            "Nenhum desconto futuro programado nos próximos "
+            f"{resultado['horizonte_dias']} dias.")
+    return resultado
+
+
+def _painel_progressao(lancamentos, saldo_livre, mostra, prefixo,
+                       completo=True):
+    """Dashboard de progressão: mês atual e 11 seguintes.
+
+    Gráfico do saldo acumulado, cartões compactos por mês
+    clicáveis para o detalhe (bolsos e compromissos), premissas
+    visíveis e editáveis, cenário com e sem gasto variável.
+    """
+    config = carregar_config()
+    reservas, _o = listar_reservas()
+    dividas, _od = listar_dividas()
+    ocultar = bool(st.session_state.get("ocultar_valores"))
+    st.markdown("### Progressão dos próximos meses")
+    if saldo_livre is None:
+        st.info("Sincronize os bancos para ver a progressão a "
+                "partir do seu saldo livre atual.")
+        return
+    col_var, col_media = st.columns(2)
+    incluir = col_var.toggle(
+        "Incluir gasto variável estimado", value=True,
+        key=f"prog_variavel_{prefixo}")
+    meses_media = col_media.selectbox(
+        "Média do gasto variável", [3, 6, 12],
+        format_func=lambda n: f"últimos {n} meses",
+        key=f"prog_media_{prefixo}")
+    dados = progressao_meses(
+        saldo_livre, meses=12, config=config,
+        lancamentos=lancamentos, reservas=reservas,
+        dividas=dividas, incluir_variavel=incluir,
+        meses_media=meses_media)
+    sem_var = progressao_meses(
+        saldo_livre, meses=12, config=config,
+        lancamentos=lancamentos, reservas=reservas,
+        dividas=dividas, incluir_variavel=False,
+        meses_media=meses_media)
+    var = dados["variavel"]
+    if not dados["configurado"]:
+        st.warning("Configure líquido e adiantamento em Dados, "
+                   "Editar configuração pessoal, para a progressão "
+                   "usar suas entradas reais.")
+    st.caption(
+        f"Partindo do saldo livre atual de {mostra(saldo_livre)}. "
+        "Entradas: só o líquido configurado, adiantamento no dia "
+        f"{config.get('dia_adiantamento') or 15} e salário no "
+        "último dia útil, sem receita nova inventada. Saídas: "
+        "recorrentes repetindo, investimento mensal, reservas e "
+        "dívidas/faturas com vencimento. Mês atual conta só o "
+        "que ainda vai acontecer (o que já entrou e saiu está no "
+        "saldo de hoje). Gasto variável estimado: média de "
+        f"{mostra(var['media'])}/mês dos últimos "
+        f"{var['meses_media']} meses completos "
+        f"({var['meses_com_dado']} com gasto registrado), fora "
+        "das categorias fixas e dos recorrentes."
+        + ("" if incluir else " Desligado neste cenário."))
+    col_com, col_sem = st.columns(2)
+    col_com.metric("Saldo em 12 meses, com variável",
+                   mostra(dados["saldo_final"]))
+    col_sem.metric("Saldo em 12 meses, sem variável",
+                   mostra(sem_var["saldo_final"]))
+    if dados["algum_negativo"]:
+        primeiro = next(l for l in dados["meses"] if l["negativo"])
+        st.error(
+            f"O saldo fica negativo em {primeiro['rotulo']}: "
+            f"{mostra(primeiro['saldo'])}. Veja o detalhe do mês "
+            "para saber o que pesa.")
+    if ocultar:
+        st.caption("Gráfico oculto junto com os valores.")
+    else:
+        grafico = pd.DataFrame(
+            {"Saldo projetado": [l["saldo"]
+                                 for l in dados["meses"]]},
+            index=[l["rotulo_curto"] for l in dados["meses"]])
+        st.line_chart(grafico, height=240)
+    aberto = st.session_state.get("prog_mes_aberto")
+    limite = 12 if completo else 4
+    for indice, linha in enumerate(dados["meses"][:limite]):
+        detalhe = (
+            f"entra {mostra(linha['entra_considerado'])}"
+            + (" (ainda a entrar)" if linha["atual"] else
+               f" (adiantamento {mostra(linha['adiantamento'])} + "
+               f"salário {mostra(linha['salario'])})")
+            + f" · comprometido {mostra(linha['comprometido'])}"
+            + (f" · variável {mostra(linha['variavel'])}"
+               if incluir else "")
+            + f" · resultado {mostra(linha['resultado'])}")
+        if linha["bolsos_estourados"]:
+            detalhe += (" · bolso estourado: "
+                        + ", ".join(linha["bolsos_estourados"]))
+        titulo = linha["rotulo"].capitalize()
+        if linha["atual"]:
+            titulo += " (mês atual)"
+        if _linha_clicavel(
+                titulo, detalhe, mostra(linha["saldo"]),
+                key=f"prog_{prefixo}_{indice}",
+                classe_valor=("negativo" if linha["negativo"]
+                              else "")):
+            st.session_state["prog_mes_aberto"] = (
+                None if aberto == indice else indice)
+            st.rerun()
+        if aberto == indice:
+            _detalhe_mes_progressao(linha, mostra, incluir)
+    if not completo:
+        st.caption("Os 12 meses completos, com premissas, ficam "
+                   "na seção Planejamento.")
+
+
+def _detalhe_mes_progressao(linha, mostra, incluir_variavel):
+    """Detalhe de um mês da progressão: bolsos e compromissos."""
+    with st.container(border=True):
+        st.markdown(f"#### {linha['rotulo'].capitalize()}")
+        ciclo = linha["ciclo"]
+        for chave in ("adiantamento", "salario"):
+            bolso = ciclo["bolsos"][chave]
+            entrada = date.fromisoformat(
+                bolso["data_entrada"]).strftime("%d/%m/%Y")
+            _lista_compacta([{
+                "titulo": bolso["rotulo"],
+                "detalhe": f"entra em {entrada} · comprometido "
+                           f"{mostra(bolso['comprometido'])} · já "
+                           f"saiu {mostra(bolso['saiu'])}"
+                           + (" · ESTOURADO"
+                              if bolso["estourado"] else ""),
+                "valor": mostra(bolso["sobra"]),
+                "classe": ("negativo" if bolso["estourado"]
+                           else "positivo")}])
+            itens = bolso["itens_comprometidos"]
+            if itens:
+                _lista_compacta([{
+                    "titulo": mascarar_documentos(item["nome"]),
+                    "detalhe": f"{item['origem']} · vence em "
+                               + date.fromisoformat(
+                                   item["data"]).strftime(
+                                       "%d/%m/%Y")
+                               + (f" · {item['detalhe']}"
+                                  if item.get("detalhe") else ""),
+                    "valor": mostra(item["valor"])}
+                    for item in itens])
+            else:
+                st.caption(f"Nenhum compromisso no bolso "
+                           f"{bolso['rotulo'].lower()}.")
+        quebra = []
+        for rotulo, valor in (
+                ("Recorrentes", linha["recorrentes"]),
+                ("Investimento mensal", linha["investimento"]),
+                ("Reservas com data", linha["reservas"]),
+                ("Dívidas e faturas", linha["dividas"])):
+            if valor:
+                quebra.append({"titulo": rotulo, "detalhe": "",
+                               "valor": mostra(valor)})
+        if quebra:
+            st.markdown("**Comprometido por tipo**")
+            _lista_compacta(quebra)
+        if incluir_variavel:
+            st.caption(
+                f"Gasto variável estimado do mês: "
+                f"{mostra(linha['variavel'])} (média recente, "
+                "premissa no topo da progressão).")
+        _lista_compacta([
+            {"titulo": "Resultado do mês",
+             "detalhe": "variação projetada do saldo",
+             "valor": mostra(linha["resultado"]),
+             "classe": ("negativo" if linha["resultado"] < 0
+                        else "positivo")},
+            {"titulo": "Saldo projetado acumulado",
+             "detalhe": "saldo livre atual mais os resultados "
+                        "até este mês",
+             "valor": mostra(linha["saldo"]),
+             "classe": ("negativo" if linha["negativo"] else ""),
+             "forte": True}])
+        if st.button("Voltar para a progressão",
+                     key=f"prog_voltar_{linha['ano']}_{linha['mes']}",
+                     width="stretch"):
+            st.session_state["prog_mes_aberto"] = None
+            st.rerun()
+
+
+def aba_visao(lancamentos, ano, mes):
+    # Transferência entre contas próprias não é receita nem despesa.
+    lancamentos = sem_transferencias_internas(lancamentos)
+    do_periodo = do_mes(lancamentos, ano, mes)
+    receitas = soma(do_periodo, "receita")
+    despesas = soma(do_periodo, "despesa")
+    investimentos = soma(do_periodo, "investimento")
+    saldo_livre = receitas - despesas - investimentos
+
+    ocultar = bool(st.session_state.get("ocultar_valores"))
+    def mostra(valor):
+        return "R$ •••••" if ocultar else brl(valor)
+
+    # Saldo livre de verdade: disponível nos bancos MENOS reservas
+    # ativas. Conta marcada como "não é saldo livre" ou "ignorar"
+    # (ex.: fatura com limite garantido) nem entra no disponível.
+    # Sem sincronização, o cartão mostra o resultado do mês.
+    saldos = carregar_saldos_bancos()
+    reservas, _origem_reservas = listar_reservas()
+    disponivel, resumo_saldos = saldo_disponivel_bancos(saldos)
+    tem_saldos = disponivel is not None
+    resumo_r = resumo_reservas(reservas, disponivel)
+    if tem_saldos:
+        livre = resumo_r["saldo_livre"]
+        classe = "cartao-saldo negativo" if livre < 0 else "cartao-saldo"
+        st.markdown(
+            f"""<div class="{classe}">
+                  <div class="rotulo">Saldo livre · disponível menos reservas</div>
+                  <div class="valor">{mostra(livre)}</div>
+                  <div class="detalhe">Disponível nos bancos
+                  {mostra(resumo_r['saldo_total'])} − reservado
+                  {mostra(resumo_r['total_reservado'])} = livre
+                  {mostra(livre)}</div>
+                </div>""",
+            unsafe_allow_html=True)
+        if resumo_r["livre_negativo"]:
+            st.error(
+                "As reservas ativas passam do saldo disponível "
+                "nos bancos: "
+                f"faltam {mostra(abs(livre))} para cobrir tudo que já "
+                "tem destino. Confira as reservas na seção Reservas.")
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Disponível nos bancos",
+                    mostra(resumo_r["saldo_total"]),
+                    help="Só contas marcadas como saldo disponível "
+                         "na seção Banco.")
+        col2.metric("Reservado (já tem destino)",
+                    mostra(resumo_r["total_reservado"]))
+        col3.metric("Saldo livre", mostra(livre),
+                    help="Disponível nos bancos menos reservas "
+                         "ativas. É este número que pode ser gasto.")
+        _botao_detalhe(col1, "Ver de onde vem o disponível", "disponivel")
+        _botao_detalhe(col2, "Ver de onde vem o reservado", "reservado")
+        _botao_detalhe(col3, "Ver de onde vem o saldo livre", "livre")
+        detalhe_aberto = st.session_state.get("detalhe_dashboard")
+        if detalhe_aberto in ("disponivel", "reservado", "livre"):
+            _painel_detalhe_saldo(
+                detalhe_aberto,
+                composicao_saldo_livre(resumo_saldos, resumo_r),
+                mostra, _formatar_quando(saldos.get("quando")))
+        _aviso_bancos_sem_nome(saldos, chave="visao")
+        # Individuais primeiro, agregados depois, sem clicar.
+        _painel_ultimos_valores(lancamentos, mostra, "visao")
+        st.caption("Resultado do mês no orçamento: receitas "
+                   f"{mostra(receitas)} · despesas {mostra(despesas)} "
+                   f"· investido {mostra(investimentos)} · sobra do "
+                   f"mês {mostra(saldo_livre)}.")
+    else:
+        classe = "cartao-saldo negativo" if saldo_livre < 0 else "cartao-saldo"
+        st.markdown(
+            f"""<div class="{classe}">
+                  <div class="rotulo">Sobra do mês · {MESES_PT[mes-1]} de {ano}</div>
+                  <div class="valor">{mostra(saldo_livre)}</div>
+                  <div class="detalhe">Receitas {mostra(receitas)} · Despesas
+                  {mostra(despesas)} · Investido {mostra(investimentos)}</div>
+                </div>""",
+            unsafe_allow_html=True)
+        if resumo_r["total_reservado"] > 0:
+            st.info(
+                f"Você tem {mostra(resumo_r['total_reservado'])} em "
+                "reservas ativas. Sincronize os bancos na seção Banco "
+                "para o cartão principal virar o saldo livre "
+                "(disponível nos bancos menos reservas).")
+        elif pluggy_configurado():
+            st.caption("Sincronize na seção Banco para ver o saldo "
+                       "livre: disponível nos bancos menos reservas.")
+
+    if resumo_r["ativas"]:
+        st.subheader("Reservas ativas (fora do saldo livre)")
+        linhas_reservas = []
+        for reserva in resumo_r["ativas"]:
+            detalhes = []
+            if reserva.get("banco"):
+                detalhes.append(f"guardado em {reserva['banco']}")
+            if reserva.get("data_prevista"):
+                detalhes.append(
+                    "uso previsto em " + date.fromisoformat(
+                        str(reserva["data_prevista"])[:10]
+                    ).strftime("%d/%m/%Y"))
+            linhas_reservas.append({
+                "titulo": mascarar_documentos(str(reserva["nome"])),
+                "detalhe": " · ".join(detalhes),
+                "valor": mostra(float(reserva["valor"] or 0))})
+        _lista_compacta(linhas_reservas)
+        st.caption("Gerencie na seção Reservas. Ao usar o dinheiro, "
+                   "marque a reserva como usada e ela sai da conta.")
+
+    _painel_bolsos(lancamentos, ano, mes, mostra, "visao")
+    if tem_saldos:
+        _painel_saldo_projetado(lancamentos, livre, mostra)
+        _painel_progressao(lancamentos, livre, mostra, "visao",
+                           completo=False)
+
+    if receitas > 0:
+        usado = min(max((despesas + investimentos) / receitas, 0.0), 1.0)
+        st.progress(usado, text=f"{usado:.0%} da receita do mês comprometida")
+    else:
+        st.info("Nenhuma receita lançada neste mês. Use o botão abaixo para "
+                "gerar salário, contas recorrentes e Tesouro do mês.")
+
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Receitas", mostra(receitas))
+    col2.metric("Despesas", mostra(despesas))
+    col3.metric("Investimento", mostra(investimentos))
+    _botao_detalhe(col1, "Ver de onde vem as receitas", "receitas")
+    _botao_detalhe(col2, "Ver de onde vem as despesas", "despesas")
+    _botao_detalhe(col3, "Ver de onde vem o investimento", "investimento")
+    detalhe_mes = st.session_state.get("detalhe_dashboard")
+    if detalhe_mes in ("receitas", "despesas", "investimento"):
+        _painel_detalhe_mes(detalhe_mes, do_periodo, mostra,
+                            ano, mes)
+
+    if st.button("Gerar lançamentos do mês "
+                 "(salário, recorrentes, Tesouro)",
+                 width="stretch"):
+        criados = gerar_lancamentos_do_mes(ano, mes)
+        flash(f"{criados} lançamento(s) do mês criado(s)." if criados
+              else "Os lançamentos deste mês já existiam, nada duplicado.")
+        st.rerun()
+
+    st.subheader("Vencimentos pendentes")
+    hoje = date.today()
+    pendentes = [l for l in lancamentos
+                 if l["tipo"] == "despesa"
+                 and not int(l.get("pago") or 0)]
+    pendentes.sort(key=lambda l: str(l["data"]))
+    if not pendentes:
+        st.caption("Nenhuma despesa pendente. Contas vencidas e "
+                   "não pagas também apareceriam aqui.")
+    if len(pendentes) > 8:
+        st.caption(f"Mostrando 8 de {len(pendentes)} pendentes, "
+                   "das mais antigas para as próximas.")
+    linhas_pendentes = []
+    for lanc in pendentes[:8]:
+        data_lanc = date.fromisoformat(str(lanc["data"])[:10])
+        dias = (data_lanc - hoje).days
+        quando = ("hoje" if dias == 0 else "amanhã" if dias == 1
+                  else f"em {dias} dias" if dias > 0
+                  else "venceu ontem" if dias == -1
+                  else f"venceu há {-dias} dias")
+        correspondente = reserva_correspondente(lanc, reservas)
+        nota_reserva = ""
+        if correspondente:
+            nota_reserva = (
+                " · reserva correspondente: "
+                + str(correspondente["nome"])
+                + (f" · guardado em {correspondente['banco']}"
+                   if correspondente.get("banco") else ""))
+        linhas_pendentes.append({
+            "titulo": mascarar_documentos(lanc["descricao"]),
+            "detalhe": f"{data_lanc.strftime('%d/%m/%Y')} · "
+                       f"{quando}{nota_reserva}",
+            "valor": mostra(float(lanc["valor"])),
+            "classe_valor": "negativo" if dias < 0 else
+                            "alerta" if dias <= 2 else ""})
+    _lista_compacta(linhas_pendentes)
+
+    config = carregar_config()
+    referencias = []
+    if config["adiantamento"] > 0:
+        referencias.append(
+            f"adiantamento de {mostra(config['adiantamento'])}")
+    if config["vr_mensal"] > 0:
+        referencias.append(f"VR de {mostra(config['vr_mensal'])}/mês para "
+                           "alimentação (fora do saldo)")
+    if referencias:
+        st.caption("Referências: " + " · ".join(referencias) + ".")
+    if config["liquido_padrao"] <= 0 and not config["recorrentes"]:
+        st.info("Configure seus valores pessoais na seção Dados "
+                "(salário, contas recorrentes e limites). Eles ficam "
+                "salvos no banco, fora do código.")
+    fim_destinos = date(ano, mes,
+                        calendar.monthrange(ano, mes)[1])
+    inicio_destinos = fim_destinos - timedelta(days=182)
+    _secao_destinos_recorrentes(
+        lancamentos, inicio_destinos, fim_destinos, mostra,
+        "visao", limite=5, drill=False)
+    st.caption("Ranking dos últimos 6 meses até o mês "
+               "selecionado. Na Análise dá para mudar o período "
+               "e ver o ranking completo.")
+    secao_dashboard_extra(lancamentos, ano, mes)
+
+
+def aba_lancamentos(lancamentos, categorias):
+    mostra, _ocultar = _mostra_valor()
+    nomes_categorias = [c["nome"] for c in categorias]
+    if _painel_preguicoso("Cadastro rápido de despesa",
+                         "cadastro_rapido"):
+        # Fora de form de propósito: a sugestão de categoria
+        # acompanha a digitação e erro de validação não apaga
+        # o que foi digitado.
+        rodada = int(st.session_state.get("rodada_rapida", 0))
+        col_desc, col_valor = st.columns([3, 2])
+        desc_rapida = col_desc.text_input(
+            "Descrição", placeholder="Ex.: padaria",
+            max_chars=TEXTO_MAXIMO, key=f"desc_rapida_{rodada}")
+        valor_rapido = col_valor.number_input(
+            "Valor (R$)", min_value=0.01, max_value=VALOR_MAXIMO,
+            value=None, placeholder="0,00",
+            step=1.0, format="%.2f", key=f"valor_rapido_{rodada}")
+        sugestao = sugerir_categoria(desc_rapida, lancamentos) \
+            if len((desc_rapida or "").strip()) >= 3 else None
+        indice = (nomes_categorias.index(sugestao)
+                  if sugestao in nomes_categorias else 0)
+        categoria_rapida = st.selectbox(
+            "Categoria" + (f" (sugerida pelo histórico: {sugestao})"
+                           if sugestao else ""),
+            nomes_categorias, index=indice,
+            key=f"cat_rapida_{rodada}_{sugestao or ''}")
+        st.caption("Cadastro rápido grava como despesa de hoje, "
+                   "paga no Pix. Para outra data, forma ou "
+                   "tipo, use o formulário abaixo.")
+        if st.button("Adicionar despesa de hoje (Pix, já paga)",
+                     type="primary", width="stretch",
+                     key="adicionar_rapida"):
+            if not desc_rapida.strip():
+                st.error("Informe uma descrição.")
+            elif not valor_rapido:
+                st.error("Informe o valor da despesa.")
+            else:
+                inserir_lancamento(
+                    date.today().isoformat(), "despesa",
+                    categoria_rapida, desc_rapida.strip(),
+                    valor_rapido, "Pix", 0, 1)
+                st.session_state["rodada_rapida"] = rodada + 1
+                flash("Despesa adicionada.")
+                st.rerun()
+    with st.form("novo_lancamento"):
+        st.subheader("Novo lançamento")
+        tipo = st.segmented_control(
+            "Tipo", TIPOS, default="despesa",
+            format_func=lambda t: t.capitalize())
+        col_data, col_valor = st.columns(2)
+        data_lanc = col_data.date_input("Data", value=date.today(),
+                                        format="DD/MM/YYYY")
+        valor = col_valor.number_input(
+            "Valor (R$)", min_value=0.01, max_value=VALOR_MAXIMO,
+            value=None, placeholder="0,00", step=1.0, format="%.2f")
+        descricao = st.text_input("Descrição", placeholder="Ex.: mercado, "
+                                  "aluguel, salário", max_chars=TEXTO_MAXIMO)
+        col_cat, col_pag = st.columns(2)
+        categoria = col_cat.selectbox("Categoria", nomes_categorias)
+        pagamento = col_pag.selectbox("Forma de pagamento", PAGAMENTOS)
+        col_rec, col_pago = st.columns(2)
+        recorrente = col_rec.toggle("Recorrente", value=False)
+        pago = col_pago.toggle("Já pago/recebido", value=True)
+        if st.form_submit_button("Adicionar lançamento", type="primary",
+                                 width="stretch"):
+            if not descricao.strip():
+                st.error("Informe uma descrição.")
+            elif not valor:
+                st.error("Informe o valor do lançamento.")
+            else:
+                inserir_lancamento(data_lanc.isoformat(), tipo or "despesa",
+                                   categoria, descricao.strip(), valor,
+                                   pagamento, int(recorrente), int(pago))
+                flash("Lançamento adicionado.")
+                st.rerun()
+
+    st.subheader("Lançamentos")
+    col_busca, col_cat = st.columns(2)
+    busca = col_busca.text_input("Buscar", placeholder="Descrição",
+                                 key="filtro_busca_lancamentos")
+    filtro_cat = col_cat.selectbox(
+        "Categoria", ["Todas"] + nomes_categorias,
+        key="filtro_categoria_lancamentos")
+    filtrados = lancamentos
+    if busca:
+        termo = _normalizar_nome(busca)
+        filtrados = [l for l in filtrados
+                     if termo in _normalizar_nome(
+                         f"{l['descricao']} {l['categoria']} "
+                         f"{l.get('banco') or ''}")]
+    if filtro_cat != "Todas":
+        filtrados = [l for l in filtrados if l["categoria"] == filtro_cat]
+
+    if not filtrados:
+        st.info("Nenhum lançamento encontrado com esses filtros. "
+                "Limpe a busca ou escolha outra categoria; para "
+                "adicionar, use o cadastro acima.")
+    limite_lista = int(st.session_state.get("limite_lancamentos", 60))
+    if len(filtrados) > limite_lista:
+        st.caption(f"Mostrando {limite_lista} de {len(filtrados)} "
+                   "lançamentos.")
+    for indice_lanc, lanc in enumerate(filtrados[:limite_lista]):
+        sinal = "+" if lanc["tipo"] == "receita" else "-"
+        data_fmt = date.fromisoformat(
+            str(lanc["data"])[:10]).strftime("%d/%m/%Y")
+        origem = ""
+        if lanc.get("banco"):
+            origem = f" · {lanc['banco']}"
+            if lanc.get("conta"):
+                origem += f" {lanc['conta']}"
+        detalhe = (
+            f"{data_fmt} · {lanc['categoria']} · "
+            f"{lanc['pagamento']}{origem}"
+            + (" · recorrente"
+               if int(lanc.get("recorrente") or 0) else "")
+            + ("" if int(lanc.get("pago") or 0)
+               else " · pendente")
+            + (" · transferência entre suas contas "
+               "(fora da análise)"
+               if _eh_transferencia_interna(lanc) else ""))
+        chave_aberto = f"{indice_lanc}_{lanc['id']}"
+        if _linha_clicavel(
+                mascarar_documentos(lanc["descricao"]), detalhe,
+                f"{sinal} {mostra(float(lanc['valor']))}",
+                key=f"lanc_abrir_{indice_lanc}_{lanc['id']}",
+                classe_valor=("positivo"
+                              if lanc["tipo"] == "receita"
+                              else "")):
+            atual = st.session_state.get("lancamento_aberto")
+            st.session_state["lancamento_aberto"] = (
+                None if atual == chave_aberto else chave_aberto)
+            st.rerun()
+        if st.session_state.get("lancamento_aberto") == chave_aberto:
+            with st.container(border=True):
+                col_corr, col_btn_corr = st.columns([3, 2])
+                nova_cat = col_corr.selectbox(
+                    "Corrigir categoria", nomes_categorias,
+                    index=(nomes_categorias.index(lanc["categoria"])
+                           if lanc["categoria"] in nomes_categorias else 0),
+                    key=f"cat_{indice_lanc}_{lanc['id']}", label_visibility="collapsed")
+                if col_btn_corr.button("Corrigir categoria",
+                                       key=f"corrigir_cat_{indice_lanc}_{lanc['id']}",
+                                       width="stretch"):
+                    if nova_cat == lanc["categoria"]:
+                        flash("Categoria já é essa; nada mudou.")
+                    else:
+                        atualizar_categoria(lanc["id"], nova_cat)
+                        flash("Categoria corrigida.")
+                    st.rerun()
+                col_pago, col_excluir = st.columns(2)
+                rotulo_pago = (
+                    "Marcar como pendente" if int(lanc.get("pago") or 0)
+                    else "Marcar como recebido" if lanc["tipo"] == "receita"
+                    else "Marcar como pago")
+                if col_pago.button(rotulo_pago, key=f"pago_{indice_lanc}_{lanc['id']}",
+                                   width="stretch"):
+                    atualizar_pago(lanc["id"], 0 if int(lanc.get("pago") or 0) else 1)
+                    flash("Lançamento marcado como "
+                          + ("pendente." if int(lanc.get("pago") or 0)
+                             else "pago/recebido."))
+                    st.rerun()
+                if _eh_transferencia_interna(lanc) and st.button(
+                        "Não é transferência entre minhas contas (desfazer)",
+                        key=f"desfazer_interna_{indice_lanc}_{lanc['id']}", width="stretch"):
+                    desfazer_transferencia_interna(
+                        grupo=lanc.get("transferencia_grupo"),
+                        lanc_id=lanc["id"])
+                    flash("Marcação desfeita: os dois lados voltaram para a "
+                          "análise.")
+                    st.rerun()
+                chave_confirma = f"confirmar_excluir_{indice_lanc}_{lanc['id']}"
+                if st.session_state.get(chave_confirma):
+                    if col_excluir.button("Confirmar exclusão",
+                                          key=f"excluir_{indice_lanc}_{lanc['id']}",
+                                          type="primary",
+                                          width="stretch"):
+                        excluir_lancamento(lanc["id"])
+                        st.session_state.pop(chave_confirma, None)
+                        flash("Lançamento excluído. Ele fica na "
+                              "lixeira da seção Dados.")
+                        st.rerun()
+                elif col_excluir.button("Excluir",
+                                        key=f"excluir_{indice_lanc}_{lanc['id']}",
+                                        width="stretch"):
+                    st.session_state[chave_confirma] = True
+                    st.rerun()
+                if st.session_state.get(chave_confirma) and st.button(
+                        "Cancelar exclusão",
+                        key=f"cancelar_excluir_{indice_lanc}_{lanc['id']}",
+                        width="stretch"):
+                    st.session_state.pop(chave_confirma, None)
+                    st.rerun()
+    if len(filtrados) > limite_lista and st.button(
+            f"Mostrar mais lançamentos "
+            f"({len(filtrados) - limite_lista} restantes)",
+            key="mostrar_mais_lancamentos", width="stretch"):
+        st.session_state["limite_lancamentos"] = limite_lista + 60
+        st.rerun()
+
+
+def aba_categorias(lancamentos, categorias, ano, mes):
+    mostra, ocultar = _mostra_valor()
+    do_periodo = [l for l in do_mes(sem_transferencias_internas(lancamentos),
+                                    ano, mes)
+                  if l["tipo"] in ("despesa", "investimento")]
+    gasto_por_categoria = {}
+    for lanc in do_periodo:
+        gasto_por_categoria[lanc["categoria"]] = (
+            gasto_por_categoria.get(lanc["categoria"], 0.0)
+            + float(lanc["valor"]))
+
+    st.subheader(f"Limites de {MESES_PT[mes-1]} de {ano}")
+    linhas_limites = []
+    for cat in categorias:
+        nome, limite = cat["nome"], float(cat["limite"] or 0)
+        gasto = gasto_por_categoria.get(nome, 0.0)
+        if limite <= 0 and gasto == 0:
+            continue
+        if limite > 0:
+            proporcao = gasto / limite
+            detalhe = (
+                f"limite estourado em {mostra(gasto - limite)}"
+                if proporcao > 1 else
+                f"{proporcao:.0%} do limite de {mostra(limite)} "
+                "usado")
+            linhas_limites.append({
+                "titulo": nome, "detalhe": detalhe,
+                "valor": mostra(gasto), "barra": proporcao,
+                "classe_valor": ("negativo" if proporcao > 1
+                                 else "alerta"
+                                 if proporcao >= 0.8 else "")})
+        else:
+            linhas_limites.append({
+                "titulo": nome, "detalhe": "sem limite definido",
+                "valor": mostra(gasto)})
+    _lista_compacta(linhas_limites)
+
+    st.subheader("Despesas por categoria no mês")
+    if gasto_por_categoria and ocultar:
+        st.caption("Gráfico oculto enquanto os valores estiverem "
+                   "ocultos.")
+    elif gasto_por_categoria:
+        serie = pd.Series(gasto_por_categoria).sort_values(ascending=True)
+        st.bar_chart(serie, horizontal=True, color="#0F766E",
+                     height=300)
+    else:
+        st.caption("Sem despesas lançadas neste mês.")
+
+    if _painel_preguicoso("Editar limites mensais",
+                         "editar_limites"):
+        for indice_cat, cat in enumerate(categorias):
+            novo = st.number_input(
+                f"Limite — {cat['nome']} (R$)", min_value=0.0,
+                value=float(cat["limite"] or 0), step=10.0, format="%.2f",
+                key=f"limite_{indice_cat}_{cat['nome']}")
+            if novo != float(cat["limite"] or 0):
+                salvar_limite_categoria(cat["nome"], novo)
+        st.caption("Os limites são salvos ao alterar o valor.")
+
+
+def aba_recorrentes(lancamentos, ano, mes):
+    mostra, _ocultar = _mostra_valor()
+    st.subheader("Contas recorrentes")
+    st.caption("Pré-carregadas com os seus valores. Use “Gerar lançamentos "
+               "do mês” na seção Visão para lançá-las e marque o pagamento "
+               "aqui ou na seção Lançamentos.")
+    do_periodo = do_mes(lancamentos, ano, mes)
+    for indice_rec, rec in enumerate(listar_recorrentes()):
+        lanc = next((l for l in do_periodo
+                     if l["descricao"] == rec["nome"]
+                     and int(l.get("recorrente") or 0)), None)
+        with st.container(border=True):
+            col_info, col_acao = st.columns([3, 2])
+            col_info.markdown(
+                f"**{texto_md(rec['nome'])}**  \n{mostra(float(rec['valor']))} · "
+                f"vence dia {int(rec['dia'])} · {texto_md(rec['categoria'])}")
+            if lanc is None:
+                col_acao.caption("Não lançado neste mês")
+            elif int(lanc.get("pago") or 0):
+                col_acao.success("Pago")
+                if col_acao.button(
+                        "Desmarcar",
+                        key=f"rec_desmarcar_{indice_rec}_{rec['id']}",
+                                   width="stretch"):
+                    atualizar_pago(lanc["id"], 0)
+                    flash("Conta recorrente desmarcada: voltou a "
+                          "pendente.")
+                    st.rerun()
+            else:
+                if col_acao.button(
+                        "Marcar como pago",
+                        key=f"rec_pagar_{indice_rec}_{rec['id']}",
+                                   type="primary", width="stretch"):
+                    atualizar_pago(lanc["id"], 1)
+                    flash("Conta recorrente marcada como paga.")
+                    st.rerun()
+    total = sum(float(r["valor"]) for r in listar_recorrentes())
+    st.metric("Total mensal recorrente", mostra(total))
+
+
+def aba_projecao():
+    mostra, ocultar = _mostra_valor()
+    st.subheader("Projeção 2027")
+    config = carregar_config()
+    if config["liquido_padrao"] <= 0:
+        st.info("Configure salário, recorrentes e pontuais na seção Dados "
+                "para a projeção refletir seus números.")
+    st.caption(
+        f"Premissas da sua configuração: salário líquido de "
+        f"{mostra(liquido_do_mes(2027, 1))} em janeiro e "
+        f"{mostra(config['liquido_padrao'])} nos demais meses (salvo "
+        "mês especial configurado); contas recorrentes e despesas "
+        f"pontuais cadastradas; Tesouro Direto de "
+        f"{mostra(config['tesouro_mensal'])}"
+        f"/mês a partir de {config['tesouro_inicio'] or '—'}. "
+        "VR fora da projeção.")
+    linhas = projecao_2027()
+    if ocultar:
+        st.caption("Gráficos e tabela ocultos enquanto os valores "
+                   "estiverem ocultos.")
+    else:
+        df = pd.DataFrame(linhas).set_index("Mês")
+        st.bar_chart(df[["Resultado"]], color="#0F766E", height=280)
+        st.line_chart(df[["Acumulado", "Tesouro acumulado"]],
+                      color=["#0F766E", "#64748B"], height=280)
+        tabela = df.copy()
+        for coluna in tabela.columns:
+            tabela[coluna] = tabela[coluna].map(brl)
+        st.dataframe(tabela, width="stretch")
+        st.caption("Tabela larga: arraste para o lado para ver "
+                   "todas as colunas.")
+    st.metric("Tesouro Direto investido em 2027",
+              mostra(linhas[-1]["Tesouro acumulado"]))
+    st.metric("Sobra acumulada no ano", mostra(linhas[-1]["Acumulado"]))
+
+
+
+def _sincronizar_e_guardar(apenas_indice=None, desde=None):
+    """Sincroniza (todos ou um banco), guarda saldos e mostra
+    resultado, com progresso por banco/página em importação longa."""
+    barra = st.progress(0, text="Preparando a importação...")
+    estado = {"bancos_vistos": set()}
+
+    def _progresso(evento):
+        total = evento.get("total_bancos") or max(
+            len(estado["bancos_vistos"]), 1)
+        if evento.get("inicio_banco"):
+            estado["bancos_vistos"].add(evento["indice"])
+        fracao = min(len(estado["bancos_vistos"]) / max(total, 1),
+                     0.95)
+        nome = evento.get("banco") or "banco conectado"
+        barra.progress(
+            fracao,
+            text=(f"Importando {nome}: página "
+                  f"{evento.get('paginas', 0)}, "
+                  f"{evento.get('novas', 0)} novo(s), "
+                  f"{evento.get('repetidas', 0)} já existente(s). "
+                  "Período longo pode demorar; não feche a tela."))
+    try:
+        resultado = sincronizar_pluggy(
+            apenas_indice=apenas_indice, desde=desde,
+            progresso=_progresso)
+        barra.progress(1.0, text="Importação concluída.")
+    except Exception:
+        barra.empty()
+        st.error("Não foi possível sincronizar agora. Confira se o "
+                 "consentimento continua ativo no Pluggy Passport e "
+                 "tente de novo em alguns instantes.")
+        return
+    salvar_saldos_bancos(resultado["bancos"])
+    try:
+        # Saldo negativo/fatura viram dívida automática (cheque
+        # especial nunca); falha aqui não derruba a sincronização.
+        sincronizar_dividas_automaticas()
+    except Exception:
+        _avisar_dados("Os saldos sincronizaram, mas as dívidas "
+                      "automáticas não atualizaram agora. Confira "
+                      "a seção Dívidas após a próxima sincronização.")
+    st.session_state["ultima_sincronizacao"] = resultado
+    if any(b["erro"] for b in resultado["bancos"]):
+        flash("Sincronização concluída com um banco falhando: os demais "
+              "foram atualizados. Confira o consentimento do banco que "
+              "falhou no Pluggy Passport.")
+    else:
+        flash("Sincronização concluída.")
+    st.rerun()
+
+
+def _ao_mudar_classificacao(banco, rotulo, conta_hash, chave_widget):
+    """Callback de um toque: salva a marcação e reflete em Dívidas."""
+    classe = st.session_state.get(f"classe_{chave_widget}",
+                                  "disponivel")
+    motivo = st.session_state.get(f"motivo_{chave_widget}",
+                                  MOTIVOS_NAO_LIVRE[0])
+    em_dividas = bool(st.session_state.get(
+        f"em_dividas_{chave_widget}", True))
+    try:
+        onde = salvar_classificacao_conta(
+            banco, rotulo, classe, motivo, conta_hash,
+            em_dividas=em_dividas)
+        sincronizar_dividas_automaticas()
+        flash("Conta marcada: "
+              f"{CLASSES_CONTA[classe].lower()}. Saldo livre e "
+              "dívidas automáticas já refletem a marcação."
+              + (" (guardado local; rode o SQL de atualização "
+                 "para persistir no banco permanente)"
+                 if onde == "local-fallback" else ""))
+    except Exception:
+        flash("Não foi possível salvar a marcação agora. "
+              "Tente de novo em alguns instantes.")
+
+
+def aba_banco(lancamentos=None):
+    st.subheader("Bancos — Open Finance via Pluggy")
+    if not pluggy_configurado():
+        st.info(
+            "A sincronização com os bancos ainda não está configurada. "
+            "Para conectar: no Pluggy Passport, verifique seu CPF, "
+            "conecte cada banco e crie o acesso via API selecionando "
+            "todas as conexões. Depois, nos secrets do Streamlit, "
+            "adicione PLUGGY_CLIENT_ID, PLUGGY_CLIENT_SECRET e "
+            "PLUGGY_ITEM_IDS com os itemIds separados por vírgula "
+            "(passo a passo no README). A leitura é só de entradas e "
+            "saídas: nada é movimentado nas suas contas e o "
+            "consentimento de cada banco pode ser revogado quando "
+            "quiser no Passport ou no app do banco.")
+        return
+    total_bancos = len(pluggy_item_ids())
+    st.caption(
+        f"{total_bancos} banco(s) conectado(s). Importa entradas e "
+        "saídas desde a data que você escolher, sem duplicar o que "
+        "já foi importado. Somente leitura. Transferência entre "
+        "suas próprias contas é detectada e fica fora da análise, "
+        "para não inflar receita nem despesa.")
+    hoje = date.today()
+    opcao_periodo = st.segmented_control(
+        "Importar desde",
+        ["Últimos 60 dias", "6 meses", "1 ano", "Desde 01/01",
+         "Data livre"],
+        default="Últimos 60 dias", key="importacao_periodo") \
+        or "Últimos 60 dias"
+    data_livre = None
+    if opcao_periodo == "Data livre":
+        data_livre = st.date_input(
+            "Importar desde (data inicial)",
+            value=hoje - timedelta(days=PLUGGY_DIAS),
+            min_value=hoje - timedelta(
+                days=365 * PLUGGY_ANOS_MAXIMOS),
+            max_value=hoje, format="DD/MM/YYYY",
+            key="importacao_data_livre")
+    desde_importacao = periodo_importacao(
+        opcao_periodo, hoje=hoje, data_livre=data_livre)
+    st.caption(
+        f"Período solicitado: {desde_importacao.strftime('%d/%m/%Y')} "
+        f"até {hoje.strftime('%d/%m/%Y')}, valendo para sincronizar "
+        "todos ou um banco só. Limite real: cada banco/Open Finance "
+        "pode entregar histórico menor que o pedido; depois de "
+        "sincronizar, cada banco mostra o período efetivamente "
+        "importado (data mais antiga e mais recente), sem promessa "
+        "do que o banco não entregou.")
+    if st.button("Sincronizar todos os bancos",
+                 type="primary", width="stretch"):
+        _sincronizar_e_guardar(desde=desde_importacao)
+
+    ocultar = bool(st.session_state.get("ocultar_valores"))
+    mostra = lambda v: "R$ •••••" if ocultar else brl(v)  # noqa: E731
+    saldos = carregar_saldos_bancos()
+    _classificacoes, origem_class = carregar_classificacao_contas()
+    resumo_saldos = resumo_saldos_bancos(saldos)
+    por_indice = {b["indice"]: b for b in resumo_saldos["por_banco"]}
+    if saldos["bancos"]:
+        quando = _formatar_quando(saldos.get("quando"))
+        col_disp, col_fora = st.columns(2)
+        col_disp.metric("Disponível nos bancos",
+                        mostra(resumo_saldos["disponivel_total"]),
+                        help="Base do saldo livre: só contas "
+                             "disponíveis e cheque especial.")
+        col_fora.metric("Fora do saldo livre",
+                        mostra(resumo_saldos["fora_total"]),
+                        help="Contas marcadas como não é saldo "
+                             "livre ou ignorar.")
+        st.caption(f"Última sincronização: {quando}.")
+        # Individuais primeiro, agregados depois, sem clicar.
+        _painel_ultimos_valores(lancamentos, mostra, "banco")
+        st.info("Alguma conta não é dinheiro seu? Marque aqui "
+                "para sair do saldo livre.")
+        if origem_class == "local-fallback":
+            st.warning("As marcações de contas estão no banco "
+                       "local temporário: rode o SQL de "
+                       "atualização na seção Dados para persistir "
+                       "no banco permanente.")
+    resultado = st.session_state.get("ultima_sincronizacao") or {}
+    resultado_por_indice = {b["indice"]: b
+                            for b in resultado.get("bancos", [])}
+    for indice in range(total_bancos):
+        guardado = por_indice.get(indice)
+        nome = (guardado["banco"] if guardado
+                else nome_personalizado_banco(indice=indice)
+                or f"Banco conectado {indice + 1}")
+        with st.container(border=True):
+            titulo_banco = nome
+            if _eh_nome_generico_banco(nome) and guardado:
+                pista = _pista_contas_banco({
+                    "saldos": [[c["rotulo"], c["saldo"], c["hash"],
+                                c["tipo_conta"]]
+                               for c in guardado["contas"]]})
+                if pista:
+                    titulo_banco = f"{nome} · {pista}"
+            st.markdown(f"**{texto_md(titulo_banco)}**")
+            original_banco = (guardado.get("banco_original")
+                              if guardado else "")
+            if _eh_nome_agregador(original_banco) or (
+                    nome.startswith("Banco conectado")):
+                st.caption(
+                    "A conexão não trouxe o nome do banco "
+                    "(só o do agregador). Dê o nome da instituição "
+                    "abaixo, uma vez: ele vale em toda a tela "
+                    "(Reservas, Análise, Dívidas, saldo livre), "
+                    "sem ressincronizar. Na próxima "
+                    "sincronização, se a instituição vier na API "
+                    "(COMPE/nome da conta), o nome entra sozinho.")
+            if _painel_preguicoso("Nome deste banco",
+                             f"nome_banco_aberto_{indice}"):
+                with st.form(f"form_renomear_banco_{indice}"):
+                    novo_nome = st.text_input(
+                        "Nome do banco",
+                        value=(nome if not nome.startswith(
+                            "Banco conectado") else ""),
+                        placeholder="Ex.: nome da instituição",
+                        max_chars=60,
+                        key=f"nome_banco_{indice}")
+                    if st.form_submit_button(
+                            "Salvar nome", width="stretch"):
+                        try:
+                            renomear_banco(indice, novo_nome)
+                            flash("Nome salvo: o banco aparece "
+                                  "assim em toda a tela.")
+                            st.rerun()
+                        except ValueError as erro:
+                            st.error(str(erro))
+            if guardado:
+                st.metric("Disponível neste banco",
+                          mostra(guardado["disponivel"]))
+                for indice_conta, conta in enumerate(
+                        guardado["contas"]):
+                    # Chave única por conta renderizada: duas
+                    # contas do mesmo banco com mesmo rótulo
+                    # mascarado e sem hash não podem colidir.
+                    chave_widget = hashlib.sha1(
+                        f"{indice}|{indice_conta}|{nome}|"
+                        f"{conta['rotulo']}|{conta['hash']}"
+                        .encode("utf-8")).hexdigest()[:16]
+                    st.markdown(
+                        f"{texto_md(conta['rotulo'])}: "
+                        f"**{mostra(conta['saldo'])}**")
+                    st.caption(
+                        "Origem do valor: campo de saldo da "
+                        f"conexão · {_descricao_tipo_conta(conta.get('tipo_conta'))}"
+                        + (f" ({texto_md(conta['tipo_conta'])})"
+                           if conta.get("tipo_conta") else "")
+                        + ".")
+                    if conta.get("limite") is not None:
+                        st.caption(
+                            "Limite do cartão: "
+                            f"{mostra(conta['limite'])}"
+                            + (f" · limite disponível "
+                               f"{mostra(conta['limite_disponivel'])}"
+                               if conta.get("limite_disponivel")
+                               is not None else "")
+                            + ". Limite não é dinheiro guardado e "
+                            "não entra no saldo livre.")
+                    if _eh_fatura(conta):
+                        if conta.get("fatura_valor"):
+                            fonte_txt = (
+                                "pelo limite usado (limite menos "
+                                "disponível), porque o saldo do "
+                                "cartão veio zerado"
+                                if conta.get("fatura_fonte")
+                                == "limite_usado"
+                                else "pelo saldo do cartão")
+                            venc_txt = ""
+                            if conta.get("vencimento_fatura"):
+                                venc_txt = (
+                                    ", vencimento em "
+                                    + date.fromisoformat(
+                                        conta["vencimento_fatura"]
+                                    ).strftime("%d/%m/%Y"))
+                            st.caption(
+                                "Fatura em aberto de "
+                                f"{mostra(conta['fatura_valor'])} "
+                                f"({fonte_txt}{venc_txt}): fora do "
+                                "disponível e em Dívidas, "
+                                "atualizada a cada sincronização.")
+                        elif conta.get("fatura_fonte") == \
+                                "limite_sem_fatura":
+                            st.caption(
+                                "Conta de cartão sem fatura em "
+                                "aberto: o valor acima é o limite, "
+                                "não dívida, e não entra no "
+                                "disponível.")
+                        elif conta.get("fatura_fonte") == \
+                                "fatura_sem_total":
+                            st.warning(
+                                "Este cartão tem pagamento mínimo, "
+                                "mas o total da fatura não veio "
+                                "da API: lance a fatura "
+                                "manualmente em Dívidas, "
+                                "vinculando a este banco.")
+                        else:
+                            st.caption(
+                                "Conta de cartão sem fatura em "
+                                "aberto na última leitura: nada em "
+                                "Dívidas por este cartão.")
+                    elif conta.get("padrao_por_tipo"):
+                        st.warning(
+                            "Tipo de conta ambíguo para saldo "
+                            "livre: este valor ficou fora do "
+                            "disponível até você classificar "
+                            "abaixo (pode ser limite, garantia ou "
+                            "cofrinho, não dinheiro em conta).")
+                    # Valor redondo alto sem histórico compatível:
+                    # avisa para conferir, sem corrigir por conta.
+                    movimentado = sum(
+                        abs(float(l.get("valor") or 0))
+                        for l in (lancamentos or [])
+                        if (l.get("conta") or "") == conta["rotulo"]
+                        and (l.get("banco") or "") == nome)
+                    if (conta["saldo"] >= 1000
+                            and float(conta["saldo"]).is_integer()
+                            and int(conta["saldo"]) % 100 == 0
+                            and movimentado < conta["saldo"] / 3):
+                        st.warning(
+                            "Confira este valor: é redondo e alto "
+                            f"({mostra(conta['saldo'])}) e o "
+                            "histórico de lançamentos desta conta "
+                            "não mostra movimentação compatível. "
+                            "Pode ser limite de crédito ou "
+                            "garantia, não saldo guardado. Se não "
+                            "for dinheiro seu em conta, marque "
+                            "abaixo como “Não é saldo livre”.")
+                    if conta["classe"] == "cheque_especial":
+                        st.caption(
+                            "Cheque especial: continua visível, o "
+                            "saldo real reduz o disponível e nunca "
+                            "vira dívida.")
+                    elif conta["classe"] != "disponivel":
+                        st.caption(
+                            "Fora do saldo livre"
+                            + (f" — {texto_md(conta['motivo'])}"
+                               if conta["motivo"] else "")
+                            + ".")
+                    elif _eh_cheque_especial(conta):
+                        st.caption(
+                            "Detectado como cheque especial pelo "
+                            "tipo da conta: saldo negativo não "
+                            "gera dívida.")
+                    col_classe, col_motivo = st.columns(2)
+                    col_classe.selectbox(
+                        "Esta conta é",
+                        list(CLASSES_CONTA),
+                        index=list(CLASSES_CONTA).index(
+                            conta["classe"]),
+                        format_func=lambda c: CLASSES_CONTA[c],
+                        key=f"classe_{chave_widget}",
+                        on_change=_ao_mudar_classificacao,
+                        args=(nome, conta["rotulo"], conta["hash"],
+                              chave_widget))
+                    if conta["classe"] == "nao_livre":
+                        col_motivo.selectbox(
+                            "Motivo", MOTIVOS_NAO_LIVRE,
+                            index=(MOTIVOS_NAO_LIVRE.index(
+                                conta["motivo"])
+                                if conta["motivo"]
+                                in MOTIVOS_NAO_LIVRE else 0),
+                            key=f"motivo_{chave_widget}",
+                            on_change=_ao_mudar_classificacao,
+                            args=(nome, conta["rotulo"],
+                                  conta["hash"], chave_widget))
+                        st.checkbox(
+                            "Mostrar em Dívidas como fatura",
+                            value=conta["em_dividas"],
+                            key=f"em_dividas_{chave_widget}",
+                            on_change=_ao_mudar_classificacao,
+                            args=(nome, conta["rotulo"],
+                                  conta["hash"], chave_widget))
+            else:
+                st.caption("Ainda não sincronizado nesta instalação.")
+            deste = resultado_por_indice.get(indice)
+            if deste:
+                if deste["erro"]:
+                    st.error("Este banco não sincronizou. Confira se o "
+                             "consentimento continua ativo no Pluggy "
+                             "Passport e tente de novo.")
+                else:
+                    st.success(
+                        f"{deste['novas']} lançamento(s) novo(s), "
+                        f"{deste['repetidas']} já existia(m)"
+                        + (f", {deste.get('atualizadas', 0)} "
+                           "atualizado(s)"
+                           if deste.get("atualizadas") else "")
+                        + (f", {deste['ignoradas']} ignorado(s) por "
+                           "dados inválidos"
+                           if deste["ignoradas"] else "") + ".")
+                    if deste.get("desde_solicitado"):
+                        solicitado = (
+                            date.fromisoformat(
+                                deste["desde_solicitado"])
+                            .strftime("%d/%m/%Y")
+                            + " até " + date.fromisoformat(
+                                deste["ate_solicitado"])
+                            .strftime("%d/%m/%Y"))
+                        if deste.get("data_mais_antiga"):
+                            efetivo = (
+                                date.fromisoformat(
+                                    deste["data_mais_antiga"])
+                                .strftime("%d/%m/%Y")
+                                + " até " + date.fromisoformat(
+                                    deste["data_mais_recente"])
+                                .strftime("%d/%m/%Y"))
+                        else:
+                            efetivo = ("nenhuma movimentação "
+                                       "entregue neste período")
+                        st.caption(
+                            f"Período solicitado: {solicitado}. "
+                            f"Período efetivamente importado "
+                            f"deste banco: {efetivo} "
+                            f"({deste.get('paginas', 0)} página(s) "
+                            "lida(s)).")
+                    if deste.get("truncado"):
+                        st.warning(
+                            "A importação deste banco atingiu o "
+                            "teto de segurança do período e pode "
+                            "não ter trazido tudo. Sincronize de "
+                            "novo ou escolha um período menor para "
+                            "conferir o restante.")
+            if st.button("Sincronizar este banco",
+                         key=f"sincronizar_banco_{indice}",
+                         width="stretch"):
+                _sincronizar_e_guardar(apenas_indice=indice,
+                                       desde=desde_importacao)
+    if resultado.get("transferencias_internas"):
+        st.caption(
+            f"{resultado['transferencias_internas']} transferência(s) "
+            "entre suas contas detectada(s) e marcada(s) fora da "
+            "análise (mesmo valor, datas próximas, descrição de "
+            "transferência nos dois lados). Se alguma não for entre "
+            "suas contas, desfaça abaixo ou na seção Lançamentos.")
+    st.caption("Confira as categorias dos lançamentos importados na "
+               "seção Lançamentos e ajuste o que precisar. Para adicionar "
+               "outro banco: conecte no Pluggy Passport, selecione a "
+               "conexão no Acesso via API e acrescente o itemId ao "
+               "secret PLUGGY_ITEM_IDS (README).")
+
+    if lancamentos:
+        internas = [l for l in lancamentos
+                    if _eh_transferencia_interna(l)]
+        if internas:
+            st.markdown("#### Transferências entre suas contas (fora da "
+                        "análise)")
+            grupos_vistos = set()
+            for indice_grupo, lanc in enumerate(internas):
+                grupo = lanc.get("transferencia_grupo") or str(lanc["id"])
+                if grupo in grupos_vistos:
+                    continue
+                grupos_vistos.add(grupo)
+                lados = [l for l in internas
+                         if (l.get("transferencia_grupo")
+                             or str(l["id"])) == grupo]
+                descricao = " ↔ ".join(
+                    f"{texto_md(l.get('banco') or 'Banco')} "
+                    f"{'−' if l['tipo'] == 'despesa' else '+'}"
+                    f"{mostra(float(l['valor']))} em "
+                    f"{date.fromisoformat(str(l['data'])[:10]).strftime('%d/%m')}"
+                    for l in lados)
+                with st.container(border=True):
+                    st.markdown(descricao)
+                    if st.button("Desfazer marcação (voltar para a "
+                                 "análise)",
+                                 key=f"desfazer_grupo_{indice_grupo}_{grupo}",
+                                 width="stretch"):
+                        desfazer_transferencia_interna(
+                            grupo=lanc.get("transferencia_grupo"),
+                            lanc_id=lanc["id"])
+                        flash("Marcação desfeita.")
+                        st.rerun()
+
+
+def _csv_lancamentos(lancamentos):
+    saida = io.StringIO()
+    escritor = csv.writer(saida)
+    escritor.writerow(["data", "tipo", "categoria", "descricao", "valor",
+                       "pagamento", "recorrente", "pago", "origem_id",
+                       "banco", "conta", "transferencia_interna",
+                       "transferencia_grupo"])
+    for lanc in sorted(lancamentos, key=lambda l: str(l["data"])):
+        escritor.writerow([celula_csv_segura(lanc["data"]),
+                           celula_csv_segura(lanc["tipo"]),
+                           celula_csv_segura(lanc["categoria"]),
+                           celula_csv_segura(mascarar_documentos(
+                               lanc["descricao"])),
+                           lanc["valor"],
+                           celula_csv_segura(lanc["pagamento"]),
+                           lanc.get("recorrente", 0),
+                           lanc.get("pago", 1),
+                           celula_csv_segura(lanc.get("origem_id") or ""),
+                           celula_csv_segura(lanc.get("banco") or ""),
+                           celula_csv_segura(lanc.get("conta") or ""),
+                           int(lanc.get("transferencia_interna") or 0),
+                           celula_csv_segura(
+                               lanc.get("transferencia_grupo") or "")])
+    return saida.getvalue().encode("utf-8-sig")
+
+
+def _normalizar_linha_csv(linha):
+    """Aceita CSV de planilha brasileira: data DD/MM/AAAA, tipo
+    com maiúscula e valor com vírgula decimal (1.234,56)."""
+    linha = dict(linha or {})
+    data = str(linha.get("data") or "").strip()
+    m = re.fullmatch(r"(\d{2})/(\d{2})/(\d{4})", data)
+    if m:
+        linha["data"] = f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+    tipo = str(linha.get("tipo") or "").strip().lower()
+    linha["tipo"] = {"despesa": "despesa", "receita": "receita",
+                     "investimento": "investimento"}.get(tipo, tipo)
+    valor = str(linha.get("valor") or "").strip()
+    if "," in valor:
+        valor = valor.replace(".", "").replace(",", ".")
+    linha["valor"] = valor
+    return linha
+
+
+def _importar_csv_texto(texto):
+    """Importa CSV exportado; erro não derruba a seção."""
+    leitor = csv.DictReader(io.StringIO(texto))
+    importados = rejeitados = duplicados = 0
+    conteudos_existentes = {
+        _chave_conteudo(l)
+        for l in listar_lancamentos(incluir_excluidos=True)}
+    for linha_bruta in leitor:
+        linha = _normalizar_linha_csv(linha_bruta)
+        if importados + rejeitados >= CSV_LINHAS_MAXIMAS:
+            st.warning(f"Limite de {CSV_LINHAS_MAXIMAS} linhas atingido; "
+                       "o restante do arquivo foi ignorado.")
+            break
+        try:
+            if (not linha.get("origem_id")
+                    and _chave_conteudo(linha)
+                    in conteudos_existentes):
+                duplicados += 1
+                continue
+            origem = _texto_seguro(linha.get("origem_id"), 200)
+            if not origem:
+                origem = "csv:" + hashlib.sha256(
+                    _chave_conteudo(linha).encode("utf-8")
+                ).hexdigest()[:40]
+            criou = inserir_lancamento(
+                linha["data"], linha["tipo"], linha["categoria"],
+                linha["descricao"], float(linha["valor"]),
+                linha.get("pagamento") or "Pix",
+                int(linha.get("recorrente") or 0),
+                _pago_de(linha), origem_id=origem,
+                banco=_texto_seguro(linha.get("banco"), 60) or None,
+                conta=_texto_seguro(linha.get("conta"), 80) or None,
+                transferencia_interna=int(
+                    linha.get("transferencia_interna") or 0),
+                transferencia_grupo=_texto_seguro(
+                    linha.get("transferencia_grupo"), 80) or None)
+            if criou:
+                importados += 1
+                conteudos_existentes.add(_chave_conteudo(linha))
+            else:
+                duplicados += 1
+        except (KeyError, TypeError, ValueError):
+            rejeitados += 1
+            continue
+    registrar_auditoria("csv_importado",
+                        f"importados={importados}")
+    flash(f"{importados} lançamento(s) importado(s)"
+          + (f", {duplicados} já existia(m)" if duplicados else "")
+          + (f", {rejeitados} linha(s) rejeitada(s) por dados "
+             "inválidos" if rejeitados else "") + ".")
+    st.rerun()
+
+
+def aba_dados(lancamentos):
+    mostra, _ocultar = _mostra_valor()
+    st.subheader("Backup e dados")
+    if USA_SUPABASE:
+        st.success("Lançamentos salvos no Supabase (permanentes).")
+    else:
+        st.warning(
+            "Banco local (SQLite). No Streamlit Cloud o disco é temporário "
+            "e os dados podem se perder em reinicializações. Faça o "
+            "backup criptografado abaixo ou configure o Supabase "
+            "(veja o README).")
+
+    st.markdown("#### Backup criptografado (recomendado)")
+    st.caption("Arquivo cifrado com AES-256-GCM e senha sua (12+ "
+               "caracteres, diferente da senha do app). Inclui "
+               "lançamentos, dívidas e configuração. Sem a senha do "
+               "backup, ninguém abre — nem você. Guarde a senha no seu "
+               "gerenciador de senhas.")
+    if exigir_reautenticacao("exportar backup"):
+        senha_backup = st.text_input(
+            "Senha do backup", type="password", key="senha_backup")
+        senha_backup2 = st.text_input(
+            "Repita a senha do backup", type="password",
+            key="senha_backup2")
+        if st.button("Gerar backup criptografado",
+                     width="stretch"):
+            if senha_backup != senha_backup2:
+                st.error("As senhas do backup não conferem.")
+            else:
+                try:
+                    envelope = criptografar_backup(montar_backup(),
+                                                   senha_backup)
+                    st.session_state["backup_pronto"] = envelope
+                    registrar_auditoria(
+                        "backup_exportado",
+                        f"lancamentos={len(lancamentos)}")
+                except ValueError as erro:
+                    st.error(str(erro))
+        if st.session_state.get("backup_pronto"):
+            st.download_button(
+                "Baixar backup criptografado",
+                data=st.session_state["backup_pronto"],
+                file_name="minhas-despesas-backup.json.enc",
+                mime="application/octet-stream", width="stretch")
+
+    if _painel_preguicoso("Restaurar backup criptografado",
+                         "restaurar_backup"):
+        arquivo_backup = st.file_uploader(
+            "Arquivo .json.enc", type=["enc", "json"], key="upload_backup")
+        senha_restaurar = st.text_input(
+            "Senha do backup", type="password", key="senha_restaurar")
+        restaurar_cfg = st.toggle(
+            "Restaurar também a configuração pessoal", value=False)
+        if arquivo_backup is not None and st.button(
+                "Restaurar agora", type="primary", width="stretch"):
+            st.session_state["confirmar_restaurar_backup"] = True
+        if arquivo_backup is not None and st.session_state.get(
+                "confirmar_restaurar_backup"):
+            if exigir_reautenticacao("restaurar backup"):
+                st.session_state.pop(
+                    "confirmar_restaurar_backup", None)
+                try:
+                    dados = descriptografar_backup(
+                        arquivo_backup.getvalue(), senha_restaurar)
+                    resultado = restaurar_backup(
+                        dados, restaurar_config=restaurar_cfg)
+                    flash(
+                        f"{resultado['importados']} lançamento(s) e "
+                        f"{resultado['dividas_novas']} dívida(s) "
+                        "restaurado(s)"
+                        + (f", {resultado['duplicados']} já existia(m)"
+                           if resultado["duplicados"] else "")
+                        + (f", {resultado['rejeitados']} rejeitado(s)"
+                           if resultado["rejeitados"] else "") + ".")
+                    st.rerun()
+                except ValueError as erro:
+                    st.error(str(erro))
+
+    st.markdown("#### CSV (texto claro)")
+    st.caption("O CSV sai sem criptografia, com todo o histórico. "
+               "Prefira o backup criptografado acima.")
+    if exigir_reautenticacao("exportar CSV"):
+        st.download_button(
+            "Exportar lançamentos (CSV)",
+            data=_csv_lancamentos(lancamentos),
+            file_name="lancamentos.csv", mime="text/csv",
+            width="stretch",
+            on_click=lambda: registrar_auditoria(
+                "csv_exportado", f"lancamentos={len(lancamentos)}"))
+
+    arquivo = st.file_uploader("Importar CSV (mesmo formato da exportação)",
+                               type=["csv"])
+    if arquivo is not None and st.button("Importar agora", type="primary",
+                                         width="stretch"):
+        bruto = arquivo.getvalue()
+        texto = None
+        if len(bruto) > CSV_TAMANHO_MAXIMO:
+            st.error("Arquivo grande demais para importar (máximo 1 MB).")
+        else:
+            try:
+                texto = bruto.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                st.error("Arquivo inválido: não é um CSV em UTF-8.")
+        if texto is not None:
+            _importar_csv_texto(texto)
+    st.markdown("#### Configuração pessoal")
+    config = carregar_config()
+    origens = {"supabase": "salva no Supabase",
+               "local": "salva no banco local",
+               "secret": "vindo do secret CONFIG_PESSOAL_JSON (salve "
+                         "aqui para gravar no banco)",
+               "padrao": "ainda não configurada (valores zerados)"}
+    st.caption("Salário, recorrentes, limites e pontuais ficam fora do "
+               f"código: {origens.get(origem_config(), origem_config())}.")
+    if _painel_preguicoso("Editar configuração pessoal",
+                         "editar_config"):
+        col1, col2 = st.columns(2)
+        liquido = col1.number_input(
+            "Salário líquido mensal (R$)", min_value=0.0,
+            max_value=VALOR_MAXIMO, step=1.0, format="%.2f",
+            value=float(config["liquido_padrao"]), key="cfg_liquido")
+        vr = col2.number_input(
+            "VR mensal (R$)", min_value=0.0, max_value=VALOR_MAXIMO,
+            step=1.0, format="%.2f", value=float(config["vr_mensal"]),
+            key="cfg_vr")
+        col3, col4 = st.columns(2)
+        adiantamento = col3.number_input(
+            "Adiantamento (R$)", min_value=0.0, max_value=VALOR_MAXIMO,
+            step=1.0, format="%.2f",
+            value=float(config["adiantamento"]), key="cfg_adiantamento")
+        tesouro = col4.number_input(
+            "Investimento mensal (R$)", min_value=0.0,
+            max_value=VALOR_MAXIMO, step=1.0, format="%.2f",
+            value=float(config["tesouro_mensal"]), key="cfg_tesouro")
+        tesouro_inicio = st.text_input(
+            "Início do investimento (AAAA-MM, vazio = não investir)",
+            value=config["tesouro_inicio"] or "", key="cfg_tesouro_inicio")
+        col5, col6 = st.columns(2)
+        dia_adiantamento = col5.number_input(
+            "Dia do adiantamento", min_value=1, max_value=28,
+            step=1, value=int(config["dia_adiantamento"]),
+            key="cfg_dia_adiantamento",
+            help="Dia do mês em que o adiantamento entra.")
+        dia_corte = col6.number_input(
+            "Dia de corte dos bolsos", min_value=1, max_value=31,
+            step=1, value=int(config["dia_corte_bolso"]),
+            key="cfg_dia_corte_bolso",
+            help="Vencimentos até este dia saem do Bolso "
+                 "Adiantamento; depois dele, do Bolso Salário "
+                 "(último dia útil).")
+        st.caption(
+            "Dois bolsos: o adiantamento cobre vencimentos até "
+            "o dia de corte; o salário (líquido menos "
+            "adiantamento), no último dia útil, cobre os "
+            "vencimentos depois do corte. O painel fica na "
+            "Visão e no Planejamento.")
+        dia_limite_desconto = st.number_input(
+            "Dia limite do desconto do adiantamento",
+            min_value=1, max_value=31, step=1,
+            value=int(config["dia_limite_desconto_adiantamento"]),
+            key="cfg_dia_limite_desconto",
+            help="Saldo projetado: vencimentos até este dia já "
+                 "descontam desde a virada anterior; depois do "
+                 "dia de corte, descontam na virada do bolso "
+                 "salário.")
+        excecoes_atuais = config.get("excecoes_desconto") or []
+        primeira_excecao = excecoes_atuais[0] if excecoes_atuais \
+            else None
+        usar_excecao = st.checkbox(
+            "Exceção de desconto por período (saldo projetado)",
+            value=bool(primeira_excecao), key="cfg_usar_excecao",
+            help="Vencimentos dentro do período só passam a "
+                 "descontar do saldo projetado na data de início "
+                 "do desconto, mesmo que a janela geral abrisse "
+                 "antes. Desmarque para remover.")
+        excecao_inicio = excecao_fim = excecao_desde = None
+        if usar_excecao:
+            col_e1, col_e2, col_e3 = st.columns(3)
+            excecao_inicio = col_e1.date_input(
+                "Vencimentos de",
+                value=(date.fromisoformat(
+                    primeira_excecao["inicio"])
+                    if primeira_excecao else date.today()),
+                format="DD/MM/YYYY", key="cfg_excecao_inicio")
+            excecao_fim = col_e2.date_input(
+                "Vencimentos até",
+                value=(date.fromisoformat(primeira_excecao["fim"])
+                       if primeira_excecao else date.today()),
+                format="DD/MM/YYYY", key="cfg_excecao_fim")
+            excecao_desde = col_e3.date_input(
+                "Só desconta a partir de",
+                value=(date.fromisoformat(
+                    primeira_excecao["inicio_desconto"])
+                    if primeira_excecao else date.today()),
+                format="DD/MM/YYYY", key="cfg_excecao_desde")
+            st.caption(
+                "Exemplo: vencimentos de 08/01 a 20/01 só "
+                "descontando a partir de 08/01; antes disso, do "
+                "saldo atual só descontam os vencimentos "
+                "anteriores a 08/01.")
+        st.caption("Recorrentes, limites de categoria, pontuais, meses "
+                   "de salário especial e dívidas iniciais são editados "
+                   "no JSON abaixo (validado antes de salvar).")
+        resto = {chave: config[chave] for chave in
+                 ("liquido_especial", "categorias", "recorrentes",
+                  "pontuais", "dividas_iniciais")}
+        texto_json = st.text_area(
+            "Configuração avançada (JSON)",
+            value=json.dumps(resto, ensure_ascii=False, indent=2),
+            height=280, key="cfg_json")
+        if st.button("Salvar configuração", type="primary",
+                     width="stretch"):
+            try:
+                nova = json.loads(texto_json)
+                if not isinstance(nova, dict):
+                    raise ValueError("JSON inválido")
+                excecoes_novas = list(excecoes_atuais[1:])
+                if usar_excecao:
+                    excecoes_novas.insert(0, {
+                        "inicio": excecao_inicio.isoformat(),
+                        "fim": excecao_fim.isoformat(),
+                        "inicio_desconto":
+                            excecao_desde.isoformat(),
+                        "descricao": (
+                            primeira_excecao.get("descricao", "")
+                            if primeira_excecao else "")})
+                nova.update({
+                    "liquido_padrao": liquido, "vr_mensal": vr,
+                    "adiantamento": adiantamento,
+                    "dia_adiantamento": int(dia_adiantamento),
+                    "dia_corte_bolso": int(dia_corte),
+                    "dia_limite_desconto_adiantamento":
+                        int(dia_limite_desconto),
+                    "excecoes_desconto": excecoes_novas,
+                    "tesouro_mensal": tesouro,
+                    "tesouro_inicio": tesouro_inicio.strip() or None})
+                onde = salvar_config(nova)
+                flash("Configuração salva "
+                      + ("no Supabase." if onde == "supabase"
+                         else "no banco local. Crie a tabela "
+                              "configuracao no Supabase (README) para "
+                              "ficar permanente."))
+                st.rerun()
+            except (ValueError, TypeError):
+                st.error("Configuração inválida: confira o JSON e os "
+                         "valores. Nada foi salvo.")
+
+    st.markdown("#### Retenção: apagar importados do banco")
+    st.caption("Apaga definitivamente lançamentos importados via "
+               "Pluggy (não mexe nos manuais). Sugestão de política: "
+               "manter 24 meses. Faça um backup antes.")
+    bancos_importados = sorted({l["banco"] for l in lancamentos
+                                if l.get("banco")})
+    rotulos_retencao = rotulos_filtro_bancos(
+        bancos_importados, lancamentos)
+    col_banco, col_ate = st.columns(2)
+    banco_escolhido = col_banco.selectbox(
+        "Banco", ["Todos os bancos"] + bancos_importados,
+        format_func=lambda b: rotulos_retencao.get(b, b),
+        key="retencao_banco")
+    if any(_eh_nome_generico_banco(b) for b in bancos_importados):
+        _aviso_bancos_sem_nome(chave="dados")
+    ate = col_ate.date_input("Apagar importados até", value=date.today(),
+                             format="DD/MM/YYYY", key="retencao_ate")
+    banco_filtro = (None if banco_escolhido == "Todos os bancos"
+                    else banco_escolhido)
+    quantidade = sum(
+        1 for l in lancamentos
+        if str(l.get("origem_id") or "").startswith("pluggy:")
+        and (not banco_filtro or l.get("banco") == banco_filtro)
+        and str(l["data"])[:10] <= ate.isoformat())
+    st.caption(f"{quantidade} lançamento(s) importado(s) seriam "
+               "apagados definitivamente.")
+    if quantidade and exigir_reautenticacao("apagar importados"):
+        confirma = st.checkbox(
+            "Entendo que é definitivo e já fiz backup",
+            key="retencao_confirma")
+        if confirma and st.button(
+                "Apagar importados agora",
+                type="primary", width="stretch"):
+            apagados = apagar_importados(banco=banco_filtro,
+                                         ate=ate.isoformat())
+            flash(f"{apagados} lançamento(s) importado(s) apagado(s).")
+            st.rerun()
+
+    excluidos = [l for l in listar_lancamentos(incluir_excluidos=True)
+                 if l.get("excluido_em")]
+    if excluidos:
+        if _painel_preguicoso(
+                f"Lixeira de lançamentos ({len(excluidos)})",
+                "lixeira_lancamentos"):
+            if len(excluidos) > 30:
+                st.caption(f"Mostrando 30 de {len(excluidos)} "
+                           "itens da lixeira.")
+            for indice_excl, lanc in enumerate(excluidos[:30]):
+                col_info, col_restaurar, col_purgar = st.columns([3, 2, 2])
+                col_info.markdown(
+                    f"**{texto_md(mascarar_documentos(lanc['descricao']))}**"
+                    f"  \n{str(lanc['data'])[:10]} · "
+                    f"{mostra(float(lanc['valor']))}")
+                if col_restaurar.button(
+                        "Restaurar",
+                        key=f"restaurar_{indice_excl}_{lanc['id']}",
+                        width="stretch"):
+                    restaurar_lancamento(lanc["id"])
+                    flash("Lançamento restaurado.")
+                    st.rerun()
+                chave_purgar = (
+                    f"confirmar_purgar_{indice_excl}_{lanc['id']}")
+                if st.session_state.get(chave_purgar):
+                    if exigir_reautenticacao(
+                            "purgar lixeira",
+                            f"{indice_excl}_{lanc['id']}"):
+                        if st.button(
+                                "Confirmar: apagar de vez",
+                                key=f"purgar_{indice_excl}_{lanc['id']}",
+                                type="primary", width="stretch"):
+                            purgar_lancamento(lanc["id"])
+                            st.session_state.pop(chave_purgar, None)
+                            flash("Lançamento apagado "
+                                  "definitivamente.")
+                            st.rerun()
+                    if st.button(
+                            "Cancelar",
+                            key=f"cancelar_purgar_{indice_excl}_{lanc['id']}",
+                            width="stretch"):
+                        st.session_state.pop(chave_purgar, None)
+                        st.rerun()
+                elif col_purgar.button(
+                        "Apagar de vez",
+                        key=f"purgar_{indice_excl}_{lanc['id']}",
+                        width="stretch"):
+                    st.session_state[chave_purgar] = True
+                    st.rerun()
+
+    st.subheader("Segurança desta instalação")
+    if _secret("APP_PASSWORD_HASH"):
+        st.success("Senha do app guardada como hash forte "
+                   "(APP_PASSWORD_HASH).")
+    elif _secret("APP_PASSWORD"):
+        st.warning("Senha do app em texto claro nos secrets "
+                   "(APP_PASSWORD). Migre para APP_PASSWORD_HASH com o "
+                   "gerar_hash.py (README) e apague a antiga.")
+    else:
+        st.warning("Sem senha do app. A proteção é só o app privado no "
+                   "Streamlit Cloud. Configure APP_PASSWORD_HASH nos "
+                   "secrets para uma segunda camada.")
+    if USA_SUPABASE and SUPABASE_JWT:
+        st.success("Banco com papel restrito (menor privilégio ativo).")
+    elif USA_SUPABASE:
+        st.caption("Banco com chave secreta ampla (service_role). O "
+                   "papel restrito está documentado no README.")
+    st.caption("Bancos conectados via Pluggy: "
+               + (f"{len(pluggy_item_ids())}, credenciais nos secrets."
+                  if pluggy_configurado() else "não configurado."))
+    st.caption("Mantenha repositório e app privados, só você como "
+               "visualizador: não há isolamento entre usuários.")
+
+    registros = listar_auditoria(30)
+    if registros:
+        if _painel_preguicoso("Registro de ações (auditoria)",
+                               "registro_acoes"):
+            st.caption("Só data, ação e contagem. Sem valores, "
+                       "descrições ou credenciais.")
+            for registro in registros:
+                st.caption(f"{registro['quando']} · {registro['acao']}"
+                           + (f" · {registro['detalhe']}"
+                              if registro["detalhe"] else ""))
+
+
+def _linha_barra(nome, valor, percentual, detalhe=""):
+    largura = max(min(percentual * 100, 100.0), 0.0)
+    valor_txt = ("R$ •••••" if st.session_state.get("ocultar_valores")
+                 else brl(valor))
+    st.markdown(
+        f"""<div class="linha-analise">
+              <div style="flex:1"><strong>{html.escape(str(nome))}</strong>
+              <div class="barra-fundo"><div class="barra-preenchimento"
+              style="width:{largura:.1f}%"></div></div>
+              <span class="quando">{percentual:.0%} do total
+              {html.escape(detalhe)}</span></div>
+              <div><strong>{valor_txt}</strong></div>
+            </div>""", unsafe_allow_html=True)
+
+
+def _mostra_valor():
+    ocultar = bool(st.session_state.get("ocultar_valores"))
+    return (lambda v: "R$ •••••" if ocultar else brl(v)), ocultar
+
+
+def _abrir_drilldown(filtro):
+    st.session_state["drilldown"] = filtro
+    st.rerun()
+
+
+def _secao_drilldown(lancamentos, filtro, inicio, fim, rotulo_periodo):
+    """Histórico de um clique: lista filtrada com total e voltar."""
+    mostra, _ocultar = _mostra_valor()
+    if st.button("Voltar para a análise", key="drill_voltar",
+                 width="stretch"):
+        st.session_state.pop("drilldown", None)
+        st.rerun()
+    st.subheader(filtro.get("titulo", "Histórico"))
+    st.caption(f"Período: {rotulo_periodo}. Transferências entre suas "
+               "contas ficam fora, como no resto da análise.")
+    itens = filtrar_drilldown(lancamentos, filtro, inicio, fim)
+    regras, _origem = carregar_regras_categoria()
+    entradas = sum(float(l["valor"]) for l in itens
+                   if l["tipo"] == "receita")
+    saidas = sum(float(l["valor"]) for l in itens
+                 if l["tipo"] == "despesa")
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Saídas", mostra(saidas))
+    col2.metric("Entradas", mostra(entradas))
+    col3.metric("Lançamentos", str(len(itens)))
+    if not itens:
+        st.info("Nenhum lançamento neste filtro e período.")
+        return
+    for lanc in itens[:200]:
+        data_fmt = date.fromisoformat(
+            str(lanc["data"])[:10]).strftime("%d/%m/%Y")
+        _categoria, regra = classificar_descricao(
+            lanc.get("descricao"), lanc.get("tipo") or "despesa", regras)
+        if int(lanc.get("categoria_manual") or 0):
+            regra = "Categoria ajustada por você"
+        sinal = "+" if lanc["tipo"] == "receita" else "-"
+        origem = " · ".join(x for x in (
+            str(lanc.get("banco") or ""),
+            str(lanc.get("conta") or "")) if x)
+        st.markdown(
+            f"""<div class="linha-analise">
+                  <div><strong>{html.escape(mascarar_documentos(lanc['descricao']))}
+                  </strong><br><span class="quando">{data_fmt} ·
+                  {html.escape(str(lanc['categoria']))} · regra:
+                  {html.escape(regra)}
+                  {(' · ' + html.escape(origem)) if origem else ''}
+                  </span></div>
+                  <div><strong>{sinal} {mostra(float(lanc['valor']))}
+                  </strong></div>
+                </div>""", unsafe_allow_html=True)
+    if len(itens) > 200:
+        st.caption(f"Mostrando os 200 mais recentes de {len(itens)}. "
+                   "Reduza o período para ver o restante.")
+
+
+def _secao_regras_categoria(lancamentos):
+    """Regras editáveis do dono + reclassificação dos importados."""
+    regras, _origem = carregar_regras_categoria()
+    if _painel_preguicoso(
+            "Regras de categorização (suas regras vencem)",
+            "regras_categoria"):
+        st.caption(
+            "Se a descrição contém o termo, o lançamento entra na "
+            "categoria escolhida. Suas regras vêm antes das regras "
+            "padrão. Categoria que você ajustou manualmente nunca é "
+            "sobrescrita.")
+        for indice, regra in enumerate(regras):
+            col_termo, col_cat, col_apagar = st.columns([3, 3, 1])
+            col_termo.write(f"Contém “{regra['termo']}”")
+            col_cat.write(regra["categoria"])
+            chave_regra = f"confirmar_apagar_regra_{indice}"
+            if st.session_state.get(chave_regra):
+                if col_apagar.button(
+                        "Confirmar", key=f"regra_apagar_{indice}",
+                        type="primary"):
+                    salvar_regras_categoria(
+                        [r for i, r in enumerate(regras)
+                         if i != indice])
+                    st.session_state.pop(chave_regra, None)
+                    flash("Regra apagada. Reclassifique para "
+                          "aplicar.")
+                    st.rerun()
+            elif col_apagar.button("Apagar",
+                                   key=f"regra_apagar_{indice}"):
+                st.session_state[chave_regra] = True
+                st.rerun()
+        with st.form("form_nova_regra"):
+            termo = st.text_input(
+                "Termo na descrição", max_chars=60,
+                placeholder="Ex.: nome de uma loja ou pessoa")
+            categoria = st.selectbox(
+                "Categoria", CATEGORIAS_GENERICAS)
+            if st.form_submit_button("Adicionar regra",
+                                     width="stretch"):
+                if not termo.strip():
+                    st.error("Informe o termo da regra.")
+                else:
+                    salvar_regras_categoria(regras + [{
+                        "termo": termo.strip(),
+                        "categoria": categoria}])
+                    flash("Regra adicionada. Reclassifique para "
+                          "aplicar aos já importados.")
+                    st.rerun()
+        st.markdown("**Regras padrão** (nesta ordem): " + "; ".join(
+            f"{nome} → {categoria}"
+            for nome, categoria, _padrao, _tipos in REGRAS_CATEGORIA)
+            + ". Sem regra: Banco.")
+    sem_categoria = [l for l in lancamentos
+                     if l.get("categoria") == "Banco"
+                     and not int(l.get("categoria_manual") or 0)]
+    if st.button(
+            "Reclassificar lançamentos importados do banco",
+            key="reclassificar", width="stretch"):
+        resultado = reclassificar_importados(lancamentos)
+        flash(
+            f"Reclassificação pronta: {resultado['alterados']} "
+            f"lançamento(s) mudaram de categoria, "
+            f"{resultado['mantidos_manuais']} ajuste(s) seus foram "
+            f"mantidos e {resultado['sem_regra']} seguem sem regra "
+            "(Banco).")
+        st.rerun()
+    if sem_categoria:
+        st.caption(
+            f"{len(sem_categoria)} lançamento(s) ainda estão em "
+            "“Banco” porque nenhuma regra reconheceu a descrição. "
+            "Crie uma regra acima com um termo da descrição e "
+            "reclassifique.")
+
+
+def _cartao_destino(destino, indice, lancamentos, mostra, prefixo,
+                    drill=False):
+    """Um destino recorrente em destaque, com economia e meta."""
+    chave = destino["chave"]
+    sufixo = hashlib.sha1(
+        f"{prefixo}|{indice}|{chave}".encode("utf-8")
+    ).hexdigest()[:12]
+    ultima = date.fromisoformat(
+        destino["ultima_data"]).strftime("%d/%m/%Y")
+    variacao = destino.get("variacao_tendencia")
+    tendencia_txt = destino["tendencia"] + (
+        f" ({variacao:+.0%} entre as metades do período)"
+        if variacao is not None else "")
+    with st.container(border=True):
+        _lista_compacta([{
+            "titulo": f"{indice + 1}. {destino['rotulo']}",
+            "detalhe": (
+                f"{destino['tipo']} · {destino['categoria']} · "
+                f"{mostra(destino['custo_mensal'])}/mês no ritmo · "
+                f"neste mês {mostra(destino['total_mes'])} · "
+                f"{destino['ocorrencias']}x no período "
+                f"({destino['frequencia']}, típico "
+                f"{mostra(destino['valor_tipico'])}) · total "
+                f"{mostra(destino['total_periodo'])} · última em "
+                f"{ultima} · tendência: {tendencia_txt} · "
+                f"{CLASSES_DESTINO[destino['classe']]}"
+                + (f" · meta: "
+                   f"{METAS_DESTINO[destino['meta']].lower()}"
+                   if destino["meta"] else "")),
+            "valor": f"{mostra(destino['custo_anualizado'])}/ano",
+            "forte": True}])
+        st.caption(
+            "Impacto por ano = total do período projetado para "
+            "12 meses no mesmo ritmo. Se parar: economiza "
+            f"{mostra(destino['economia_parar_ano'])}/ano · "
+            "pela metade: "
+            f"{mostra(destino['economia_metade_ano'])}/ano · "
+            f"cortando 20%: {mostra(destino['economia_20_ano'])}/ano"
+            f" · cortando 10%: "
+            f"{mostra(destino['economia_10_ano'])}/ano.")
+        if destino["meta"]:
+            marcacoes, _o = carregar_marcacoes_destinos()
+            acomp = acompanhamento_destino(
+                chave, marcacoes.get(chave), lancamentos)
+            if acomp:
+                marcado = date.fromisoformat(
+                    acomp["marcado_em"]).strftime("%d/%m/%Y")
+                if acomp["status"] == "cedo":
+                    st.info(
+                        f"Meta marcada em {marcado}: ainda é cedo "
+                        f"para concluir ({acomp['dias']} dia(s), "
+                        f"{acomp['ocorrencias_depois']} gasto(s) "
+                        f"depois, {mostra(acomp['total_depois'])}). "
+                        "Com 30 dias o app compara a média "
+                        "mensal com a base de "
+                        f"{mostra(acomp['base_mensal'])}/mês.")
+                else:
+                    veredito = {
+                        "caiu": "caiu de verdade",
+                        "subiu": "subiu, não caiu",
+                        "igual": "ficou praticamente igual",
+                        "sem_base": "sem base registrada para "
+                                    "comparar",
+                    }[acomp["status"]]
+                    st.info(
+                        f"Acompanhamento desde {marcado}: média "
+                        f"de {mostra(acomp['media_mensal_depois'])}"
+                        f"/mês depois da marcação contra base de "
+                        f"{mostra(acomp['base_mensal'])}/mês "
+                        f"({mostra(acomp['diferenca_mensal'])}/mês): "
+                        f"o gasto {veredito}.")
+        col_hist, col_classe = st.columns(2)
+        if col_hist.button("Ver histórico deste destino",
+                           key=f"dest_hist_{sufixo}",
+                           width="stretch"):
+            if drill:
+                _abrir_drilldown({
+                    "tipo": "destino", "ids": destino["ids"],
+                    "titulo": f"Destino: {destino['rotulo']}"})
+            else:
+                atual = st.session_state.get(
+                    f"{prefixo}_destino_aberto")
+                st.session_state[f"{prefixo}_destino_aberto"] = (
+                    None if atual == chave else chave)
+                st.rerun()
+        chave_classe = f"dest_classe_aberta_{sufixo}"
+        if col_classe.button(
+                "Fechar classificação"
+                if st.session_state.get(chave_classe)
+                else "Classificar e meta",
+                key=f"dest_classe_btn_{sufixo}", width="stretch"):
+            st.session_state[chave_classe] = not bool(
+                st.session_state.get(chave_classe))
+            st.rerun()
+        if st.session_state.get(chave_classe):
+            with st.form(f"form_destino_{sufixo}"):
+                classe = st.selectbox(
+                    "Este destino é",
+                    list(CLASSES_DESTINO),
+                    index=list(CLASSES_DESTINO).index(
+                        destino["classe"]),
+                    format_func=lambda c: CLASSES_DESTINO[c],
+                    key=f"dest_classe_{sufixo}")
+                meta = st.selectbox(
+                    "Meta de economia",
+                    list(METAS_DESTINO),
+                    index=list(METAS_DESTINO).index(destino["meta"]),
+                    format_func=lambda m: METAS_DESTINO[m],
+                    key=f"dest_meta_{sufixo}")
+                if st.form_submit_button("Salvar marcação",
+                                         width="stretch"):
+                    salvar_marcacao_destino(
+                        chave, classe, meta,
+                        rotulo=destino["rotulo"],
+                        base_mensal=destino["custo_mensal"])
+                    flash("Destino marcado. O acompanhamento "
+                          "compara os meses seguintes com a "
+                          "média de agora.")
+                    st.rerun()
+        if not drill and st.session_state.get(
+                f"{prefixo}_destino_aberto") == chave:
+            por_id = {l["id"]: l for l in lancamentos}
+            itens = sorted(
+                (por_id[i] for i in destino["ids"] if i in por_id),
+                key=lambda l: str(l["data"]), reverse=True)
+            st.markdown(
+                f"**Histórico: {texto_md(destino['rotulo'])}** · "
+                f"{len(itens)} lançamento(s) · total "
+                f"{mostra(sum(float(l['valor']) for l in itens))}")
+            for lanc in itens[:50]:
+                data_fmt = date.fromisoformat(
+                    str(lanc["data"])[:10]).strftime("%d/%m/%Y")
+                st.markdown(
+                    f"""<div class="linha-analise"><div>
+                    <strong>{html.escape(mascarar_documentos(lanc['descricao']))}</strong><br>
+                    <span class="quando">{data_fmt} ·
+                    {html.escape(str(lanc['categoria']))}</span>
+                    </div><div><strong>-
+                    {mostra(float(lanc['valor']))}</strong></div>
+                    </div>""", unsafe_allow_html=True)
+            if len(itens) > 50:
+                st.caption(f"Mostrando os 50 mais recentes de "
+                           f"{len(itens)}.")
+            if st.button("Fechar histórico",
+                         key=f"dest_fechar_{sufixo}",
+                         width="stretch"):
+                st.session_state[f"{prefixo}_destino_aberto"] = None
+                st.rerun()
+
+
+def _secao_destinos_recorrentes(lancamentos, inicio, fim, mostra,
+                                prefixo, limite=10, drill=False):
+    """Destaque: destinos recorrentes ordenados por impacto anual."""
+    marcacoes, _origem = carregar_marcacoes_destinos()
+    destinos = destinos_recorrentes(
+        lancamentos, inicio, fim, marcacoes)
+    st.markdown("#### Destinos recorrentes em destaque")
+    st.caption(
+        "Ordenados pelo impacto anual projetado (total do "
+        "período no mesmo ritmo por 12 meses), para decidir o "
+        "que economizar e parar de consumir. Pagamento de "
+        "fatura fica fora: as compras do cartão já contam nos "
+        "destinos delas. Essencial ou cortável é você quem "
+        "classifica; o app não presume.")
+    if not destinos:
+        st.info("Nenhum destino com 3 ou mais repetições neste "
+                "período ainda. Sincronize mais meses para o "
+                "ranking aparecer.")
+        return destinos
+    analisar = [d for d in destinos if d["classe"] != "essencial"]
+    essenciais = [d for d in destinos if d["classe"] == "essencial"]
+    total_anual = sum(d["custo_anualizado"] for d in analisar)
+    st.markdown(
+        f"**{len(analisar)} destino(s) para analisar** somam "
+        f"**{mostra(total_anual)}/ano** no ritmo atual. Parar "
+        "com todos é o teto teórico; o ranking mostra onde "
+        "cada real cortado rende mais.")
+    for indice, destino in enumerate(analisar[:limite]):
+        _cartao_destino(destino, indice, lancamentos, mostra,
+                        prefixo, drill=drill)
+    if len(analisar) > limite:
+        st.caption(f"Mostrando os {limite} de maior impacto de "
+                   f"{len(analisar)} destinos. Na Análise, "
+                   "amplie o período para ver o ranking "
+                   "completo.")
+        if _painel_preguicoso(
+                f"Ver os demais destinos "
+                f"({len(analisar) - limite})",
+                f"destinos_demais_{prefixo}"):
+            for indice, destino in enumerate(
+                    analisar[limite:], start=limite):
+                _cartao_destino(destino, indice, lancamentos,
+                                mostra, prefixo, drill=drill)
+    if essenciais:
+        total_essencial = sum(d["custo_anualizado"]
+                              for d in essenciais)
+        if _painel_preguicoso(
+                f"Essenciais marcados por você "
+                f"({len(essenciais)} · {mostra(total_essencial)}"
+                "/ano)", f"destinos_essenciais_{prefixo}"):
+            st.caption("Fora do ranking de corte porque você "
+                       "marcou como essencial. Dá para "
+                       "reclassificar em cada cartão.")
+            for indice, destino in enumerate(essenciais):
+                _cartao_destino(destino, indice, lancamentos,
+                                mostra, prefixo + "_ess",
+                                drill=drill)
+    return destinos
+
+
+def aba_analise(lancamentos, ano, mes):
+    mostra, _ocultar = _mostra_valor()
+    lancamentos_todos = lancamentos
+    filtro_banco = "Todos os bancos"
+    st.subheader("Análise histórica")
+    cobertura = cobertura_dados(lancamentos)
+    if cobertura:
+        st.caption(
+            "Dados de "
+            f"{cobertura[0].strftime('%d/%m/%Y')} a "
+            f"{cobertura[1].strftime('%d/%m/%Y')} "
+            f"({len(lancamentos)} lançamento(s)). A análise cobre só "
+            "o período que os dados alcançam; sincronizar mais meses "
+            "amplia o histórico.")
+    bancos = sorted({l["banco"] for l in lancamentos if l.get("banco")})
+    if bancos:
+        rotulos_bancos = rotulos_filtro_bancos(bancos, lancamentos)
+        filtro_banco = st.selectbox(
+            "Banco", ["Todos os bancos"] + bancos
+            + ["Sem banco (manual)"],
+            format_func=lambda b: rotulos_bancos.get(b, b),
+            key="filtro_banco_analise")
+        if any(_eh_nome_generico_banco(b) for b in bancos):
+            _aviso_bancos_sem_nome(chave="analise")
+        if filtro_banco == "Sem banco (manual)":
+            lancamentos = [l for l in lancamentos if not l.get("banco")]
+        elif filtro_banco != "Todos os bancos":
+            lancamentos = [l for l in lancamentos
+                           if l.get("banco") == filtro_banco]
+    opcao = st.segmented_control(
+        "Período da análise",
+        ["Mês", "Trimestre", "Ano", "Tudo", "Personalizado"],
+        default="Mês", key="analise_periodo") or "Mês"
+    personalizado = None
+    if opcao == "Personalizado":
+        hoje = date.today()
+        intervalo = st.date_input(
+            "Intervalo", value=(date(hoje.year, 1, 1), hoje),
+            key="analise_intervalo")
+        if isinstance(intervalo, (list, tuple)) \
+                and len(intervalo) == 2:
+            personalizado = (intervalo[0], intervalo[1])
+        else:
+            st.info("Escolha a data inicial e a final do "
+                    "intervalo; enquanto isso, a análise mostra "
+                    "o mês selecionado.")
+    inicio, fim, rotulo = periodo_analise(
+        opcao, ano, mes, lancamentos, personalizado=personalizado)
+    # Drill-down aberto vale para o filtro em que foi aberto:
+    # trocar período/banco/mês fecha o histórico em vez de
+    # mostrar lista de outro recorte com o título antigo.
+    assinatura = (opcao, ano, mes, inicio.isoformat(),
+                  fim.isoformat(),
+                  st.session_state.get("filtro_banco_analise"))
+    if st.session_state.get("drilldown_assinatura") != assinatura:
+        st.session_state["drilldown_assinatura"] = assinatura
+        st.session_state.pop("drilldown", None)
+    filtro_drill = st.session_state.get("drilldown")
+    if filtro_drill:
+        _secao_drilldown(lancamentos, filtro_drill, inicio, fim,
+                         rotulo)
+        return
+    # Saldo mais recente (agora) separado da movimentação do
+    # período: individuais primeiro, agregados depois. Banco
+    # específico mostra só as contas dele; "Todos" resume todas.
+    if filtro_banco == "Sem banco (manual)":
+        st.markdown("### Saldo mais recente")
+        st.info("Lançamentos manuais não têm saldo sincronizado. "
+                "Escolha um banco ou “Todos os bancos” para ver "
+                "os últimos valores disponíveis.")
+    elif filtro_banco != "Todos os bancos":
+        _painel_ultimos_valores(
+            lancamentos_todos, mostra, "analise",
+            banco_filtro=filtro_banco,
+            titulo=f"Saldo mais recente · {filtro_banco}")
+    else:
+        _painel_ultimos_valores(
+            lancamentos_todos, mostra, "analise",
+            titulo="Saldo mais recente · todos os bancos")
+    st.markdown("### Movimentação no período")
+    historico = analisar_historico(lancamentos, inicio, fim)
+    totais = historico["totais"]
+    if totais["quantidade"] == 0:
+        st.info("Nenhum lançamento neste período. Sincronize o banco "
+                "na seção Banco ou escolha outro período.")
+    else:
+        st.markdown(f"#### {rotulo}")
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Entradas", mostra(totais["entradas"]))
+        col2.metric("Saídas", mostra(totais["saidas"]))
+        col3.metric("Saldo do período", mostra(totais["saldo"]))
+        anterior = historico["anterior"]
+        if anterior["quantidade"]:
+            partes = []
+            for chave, nome in (("entradas", "entradas"),
+                                ("saidas", "saídas")):
+                variacao = historico["variacao"][chave]
+                if variacao is not None:
+                    sinal = "+" if variacao > 0 else ""
+                    partes.append(
+                        f"{nome} {sinal}{variacao:.0%} "
+                        f"({mostra(anterior[chave])} antes)")
+            st.caption(
+                "Comparado ao período anterior de mesmo tamanho ("
+                f"{historico['anterior_inicio'].strftime('%d/%m/%Y')} "
+                f"a {historico['anterior_fim'].strftime('%d/%m/%Y')}): "
+                + "; ".join(partes)
+                + ". Comparação descritiva: contas que vencem em "
+                "meses diferentes fazem o número variar.")
+        if historico["categorias"]:
+            maior = historico["categorias"][0]
+            st.caption(
+                f"Leitura do período: a maior saída foi "
+                f"{maior['nome']}, {mostra(maior['valor'])} "
+                f"({maior['percentual']:.0%} das saídas, "
+                f"{maior['quantidade']} lançamento(s)). "
+                "Toque em qualquer item para ver o histórico dele.")
+
+        st.markdown("#### Evolução mês a mês (toque num mês)")
+        if len(historico["evolucao"]) > 1 and _ocultar:
+            st.caption("Gráfico oculto enquanto os valores "
+                       "estiverem ocultos.")
+        elif len(historico["evolucao"]) > 1:
+            quadro = pd.DataFrame(historico["evolucao"]).set_index(
+                "rotulo")
+            st.bar_chart(quadro[["entradas", "saidas"]],
+                         color=["#0F766E", "#B45309"], height=280)
+        evolucao_visivel = historico["evolucao"]
+        if len(evolucao_visivel) > 12 and not st.session_state.get(
+                "evolucao_todos_meses"):
+            if st.button(
+                    f"Mostrar todos os {len(evolucao_visivel)} "
+                    "meses da evolução",
+                    key="evolucao_mostrar_todos", width="stretch"):
+                st.session_state["evolucao_todos_meses"] = True
+                st.rerun()
+            evolucao_visivel = evolucao_visivel[-12:]
+        for indice_mes, item in enumerate(evolucao_visivel):
+            if _linha_clicavel(
+                    item["rotulo"],
+                    f"entradas {mostra(item['entradas'])} · "
+                    f"saídas {mostra(item['saidas'])}",
+                    mostra(item["saldo"]),
+                    key=f"drill_mes_{indice_mes}_{item['ano']}_{item['mes']}",
+                    classe_valor=("negativo" if item["saldo"] < 0
+                                  else "positivo")):
+                _abrir_drilldown({
+                    "tipo": "mes", "ano": item["ano"],
+                    "mes": item["mes"],
+                    "titulo": f"{MESES_PT[item['mes']-1]} de "
+                              f"{item['ano']}"})
+
+        st.markdown("#### Onde você mais gastou (toque para ver)")
+        for indice_cat, cat in enumerate(historico["categorias"]):
+            if _linha_clicavel(
+                    cat["nome"],
+                    f"{cat['percentual']:.0%} das saídas · "
+                    f"{cat['quantidade']} lançamento(s)",
+                    mostra(cat["valor"]),
+                    key=f"drill_cat_{indice_cat}_{cat['nome']}"):
+                _abrir_drilldown({
+                    "tipo": "categoria", "valor": cat["nome"],
+                    "titulo": f"Categoria: {cat['nome']}"})
+
+        st.markdown("#### Maiores gastos do período")
+        for indice, lanc in enumerate(historico["maiores"]):
+            data_fmt = date.fromisoformat(
+                str(lanc["data"])[:10]).strftime("%d/%m/%Y")
+            if _linha_clicavel(
+                    mascarar_documentos(lanc["descricao"]),
+                    f"{data_fmt} · {lanc['categoria']}",
+                    mostra(float(lanc["valor"])),
+                    key=f"drill_maior_{lanc['id']}_{indice}"):
+                _abrir_drilldown({
+                    "tipo": "descricao",
+                    "valor": _normalizar_nome(mascarar_documentos(
+                        lanc["descricao"])),
+                    "titulo": "Histórico: "
+                              + mascarar_documentos(
+                                  lanc["descricao"])})
+
+    _secao_destinos_recorrentes(
+        lancamentos, inicio, fim, mostra, "analise",
+        limite=15, drill=True)
+
+    st.markdown("#### Pessoas (Pix e transferências)")
+    st.caption("Nome extraído da descrição que o banco devolve. "
+               "Toque numa pessoa para ver tudo que entrou e saiu "
+               "com ela no período.")
+    busca_pessoa = st.text_input(
+        "Buscar pessoa", key="busca_pessoa",
+        placeholder="Ex.: nome da pessoa")
+    pessoas = pessoas_periodo(lancamentos, inicio, fim, busca_pessoa)
+    if not pessoas:
+        st.info("Nenhuma transferência com nome identificado neste "
+                "período. Se o banco não trouxer o nome na "
+                "descrição, a pessoa não aparece aqui.")
+    limite_pessoas = int(st.session_state.get(
+        "limite_pessoas_analise", 10))
+    for indice_pessoa, pessoa in enumerate(
+            pessoas[:limite_pessoas]):
+        ultima = (date.fromisoformat(pessoa["ultima_data"])
+                  .strftime("%d/%m/%Y") if pessoa["ultima_data"]
+                  else "—")
+        if _linha_clicavel(
+                pessoa["nome"],
+                f"recebido {mostra(pessoa['recebido'])} · "
+                f"{pessoa['quantidade']} transferência(s) · "
+                f"última em {ultima}",
+                f"enviado {mostra(pessoa['enviado'])}",
+                key=f"drill_pessoa_{indice_pessoa}_{pessoa['chave']}"):
+            _abrir_drilldown({
+                "tipo": "pessoa", "valor": pessoa["chave"],
+                "titulo": f"Transferências com {pessoa['nome']}"})
+    if len(pessoas) > limite_pessoas:
+        st.caption(f"Mostrando {limite_pessoas} de "
+                   f"{len(pessoas)} pessoas. Use a busca para "
+                   "achar as demais.")
+        if st.button("Mostrar mais pessoas",
+                     key="mostrar_mais_pessoas", width="stretch"):
+            st.session_state["limite_pessoas_analise"] = (
+                limite_pessoas + 20)
+            st.rerun()
+
+    st.markdown("#### Recorrências detectadas")
+    st.caption(
+        "Repetições de pelo menos 3 vezes no período, para a mesma "
+        "pessoa ou com a mesma descrição. Próxima esperada = última "
+        "ocorrência + intervalo típico entre elas; é estimativa "
+        "pela premissa, não promessa.")
+    recorrencias = detectar_recorrencias(lancamentos, inicio, fim)
+    if not recorrencias:
+        st.info("Nenhuma recorrência com 3 ou mais repetições neste "
+                "período ainda.")
+    limite_rec = int(st.session_state.get(
+        "limite_recorrencias_analise", 10))
+    for indice, rec in enumerate(recorrencias[:limite_rec]):
+        ultima = date.fromisoformat(
+            rec["ultima_data"]).strftime("%d/%m/%Y")
+        proxima = date.fromisoformat(
+            rec["proxima_esperada"]).strftime("%d/%m/%Y")
+        if _linha_clicavel(
+                rec["rotulo"],
+                f"{rec['tipo_rotulo']} · {rec['frequencia']} · "
+                f"típico {mostra(rec['valor_tipico'])} · "
+                f"{rec['ocorrencias']}x · última {ultima} · "
+                f"próxima esperada {proxima}",
+                mostra(rec["total"]),
+                key=f"drill_rec_{indice}"):
+            _abrir_drilldown({
+                "tipo": "recorrencia", "ids": rec["ids"],
+                "titulo": f"Recorrência: {rec['rotulo']}"})
+
+    if len(recorrencias) > limite_rec:
+        if st.button(
+                f"Mostrar mais recorrências "
+                f"({len(recorrencias) - limite_rec} restantes)",
+                key="mostrar_mais_recorrencias", width="stretch"):
+            st.session_state["limite_recorrencias_analise"] = (
+                limite_rec + 20)
+            st.rerun()
+
+    _secao_regras_categoria(lancamentos)
+    secao_analise_extra(lancamentos, ano, mes)
+
+
+_SELO_DIVIDA = {"negativada": "selo-negativada",
+                "em negociação": "selo-negociacao",
+                "acordada": "selo-acordada",
+                "quitada": "selo-quitada",
+                "em aberto": "selo-negociacao"}
+
+
+def _form_divida(prefixo, divida=None):
+    divida = divida or {}
+    with st.form(f"form_divida_{prefixo}"):
+        credor = st.text_input("Credor", value=divida.get("credor", ""),
+                               max_chars=80, key=f"{prefixo}_credor")
+        col1, col2 = st.columns(2)
+        valor_original = col1.number_input(
+            "Valor original (R$, 0 = a confirmar)", min_value=0.0,
+            max_value=VALOR_MAXIMO, step=1.0, format="%.2f",
+            value=float(divida.get("valor_original") or 0),
+            key=f"{prefixo}_original")
+        valor_atual = col2.number_input(
+            "Valor atual (R$, 0 = a confirmar)", min_value=0.0,
+            max_value=VALOR_MAXIMO, step=1.0, format="%.2f",
+            value=float(divida.get("valor_atual") or 0),
+            key=f"{prefixo}_atual")
+        col3, col4 = st.columns(2)
+        data_neg = col3.date_input(
+            "Data da negativação (opcional)",
+            value=(date.fromisoformat(str(divida["data_negativacao"])[:10])
+                   if divida.get("data_negativacao") else None),
+            format="DD/MM/YYYY", key=f"{prefixo}_data")
+        status_manual = list(STATUS_DIVIDA)
+        status = col4.selectbox(
+            "Status", status_manual,
+            index=(status_manual.index(divida["status"])
+                   if divida.get("status") in status_manual else 0),
+            format_func=str.capitalize, key=f"{prefixo}_status")
+        col5, col6, col7 = st.columns(3)
+        parcelas_total = col5.number_input(
+            "Parcelas do acordo", min_value=0, max_value=600, step=1,
+            value=int(divida.get("parcelas_total") or 0),
+            key=f"{prefixo}_ptotal")
+        parcelas_pagas = col6.number_input(
+            "Parcelas pagas", min_value=0, max_value=600, step=1,
+            value=int(divida.get("parcelas_pagas") or 0),
+            key=f"{prefixo}_ppagas")
+        valor_parcela = col7.number_input(
+            "Valor da parcela (R$)", min_value=0.0, max_value=VALOR_MAXIMO,
+            step=1.0, format="%.2f",
+            value=float(divida.get("valor_parcela") or 0),
+            key=f"{prefixo}_parcela")
+        bancos_conhecidos = sorted({
+            b["banco"] for b in resumo_saldos_bancos(
+                carregar_saldos_bancos())["por_banco"]})
+        opcoes_banco = ["Sem vínculo com banco"] + bancos_conhecidos
+        banco_atual = divida.get("banco") or ""
+        banco_vinculado = st.selectbox(
+            "Banco vinculado (opcional, ex.: fatura que a API "
+            "não trouxe)", opcoes_banco,
+            index=(opcoes_banco.index(banco_atual)
+                   if banco_atual in opcoes_banco else 0),
+            key=f"{prefixo}_banco")
+        vencimento = st.date_input(
+            "Próximo vencimento (opcional)",
+            value=(date.fromisoformat(str(divida["vencimento"])[:10])
+                   if divida.get("vencimento") else None),
+            format="DD/MM/YYYY", key=f"{prefixo}_venc")
+        observacao = st.text_area("Observação",
+                                  value=divida.get("observacao") or "",
+                                  max_chars=300, key=f"{prefixo}_obs")
+        enviado = st.form_submit_button(
+            "Salvar dívida" if divida else "Adicionar dívida",
+            type="primary", width="stretch")
+    if not enviado:
+        return
+    try:
+        salvar_divida({
+            "credor": credor, "valor_original": valor_original,
+            "valor_atual": valor_atual,
+            "data_negativacao": (data_neg.isoformat()
+                                 if data_neg else None),
+            "status": status,
+            "parcelas_total": int(parcelas_total),
+            "parcelas_pagas": int(parcelas_pagas),
+            "valor_parcela": valor_parcela,
+            "vencimento": (vencimento.isoformat()
+                           if vencimento else None),
+            "observacao": observacao,
+            "banco": ("" if banco_vinculado
+                      == "Sem vínculo com banco"
+                      else banco_vinculado),
+            "conta": divida.get("conta") or "",
+        }, divida_id=divida.get("id"))
+        flash("Dívida salva na área privada.")
+    except ValueError:
+        st.error("Confira os campos: credor, valores e parcelas pagas "
+                 "não podem passar do total de parcelas.")
+        return
+    except Exception:
+        st.error("Não foi possível salvar agora. Tente de novo em "
+                 "alguns instantes.")
+        return
+    st.rerun()
+
+
+def aba_dividas():
+    st.subheader("Dívidas")
+    if not senha_configurada():
+        st.warning(
+            "Esta área só fica realmente privada com a senha do app "
+            "(APP_PASSWORD_HASH nos secrets) e com o app privado no "
+            "Streamlit Cloud. Sem a senha, quem tiver acesso de "
+            "visualização ao app vê esta tela também.")
+    ocultar = bool(st.session_state.get("ocultar_valores"))
+    mostra = lambda v: "R$ •••••" if ocultar else brl(v)  # noqa: E731
+    dividas, origem = listar_dividas()
+    resumo = resumo_dividas(dividas)
+    col1, col2 = st.columns(2)
+    col1.metric("Total devido", mostra(resumo["total_atual"]),
+                help="Cartões + saldo negativo + manuais. "
+                     "Cheque especial e ocultas não entram.")
+    col2.metric("Faturas de cartão", mostra(resumo["total_cartao"]),
+                help="Fatura em aberto de cada cartão conectado, "
+                     "atualizada na sincronização.")
+    col3, col4 = st.columns(2)
+    col3.metric("Saldo negativo",
+                mostra(resumo["total_saldo_negativo"]),
+                help="Conta negativada, exceto cheque especial.")
+    col4.metric("Manuais", mostra(resumo["total_manual"]))
+    st.caption(f"{resumo['abertas']} dívida(s) aberta(s). Saldo "
+               "negativo e fatura em aberto entram automaticamente "
+               "na sincronização, exceto cheque especial.")
+    if resumo["sem_valor"]:
+        st.caption(f"{resumo['sem_valor']} dívida(s) ainda sem valor "
+                   "confirmado: o total acima não inclui esses valores.")
+    st.progress(min(resumo["progresso"], 1.0),
+                text=f"Progresso de quitação: {resumo['progresso']:.0%} "
+                     f"({resumo['progresso_base']})")
+    if origem == "supabase":
+        st.caption("Guardado no Supabase.")
+    elif origem == "local-fallback":
+        st.warning("Supabase configurado, mas a tabela de dívidas ainda "
+                   "não existe lá ou falta o SQL de atualização: as "
+                   "dívidas estão no banco local temporário. Rode o "
+                   "SQL na seção Dados para não perder em "
+                   "reinicializações nem dividir os dados.")
+    else:
+        st.caption("Guardado no banco local do app. Configure o "
+                   "Supabase (README) para não perder em "
+                   "reinicializações.")
+
+    if any(d.get("origem") == "automatica"
+           and _eh_nome_generico_banco(d.get("banco"))
+           for d in dividas):
+        _aviso_bancos_sem_nome(chave="dividas")
+    sem_fatura = bancos_sem_fatura_api()
+    if sem_fatura:
+        if _painel_preguicoso(
+                "Faturas que a API não trouxe "
+                f"({len(sem_fatura)} banco(s))",
+                "faturas_sem_api"):
+            st.caption(
+                "Estes bancos não entregaram fatura de cartão "
+                "na última sincronização. Se você tem cartão "
+                "neles com fatura em aberto, lance manualmente "
+                "abaixo vinculando ao banco; a automática "
+                "substitui quando a API trouxer.")
+            for item in sem_fatura:
+                st.markdown(
+                    f"- **{texto_md(item['banco'])}**: "
+                    f"{html.escape(item['motivo'])}.")
+    visiveis = [d for d in dividas if not int(d.get("oculta") or 0)]
+    ocultas = [d for d in dividas if int(d.get("oculta") or 0)]
+    for indice_div, divida in enumerate(visiveis):
+        automatica = divida.get("origem") == "automatica"
+        atual = float(divida.get("valor_atual") or 0)
+        original = float(divida.get("valor_original") or 0)
+        chave_div_aberta = f"{indice_div}_{divida['id']}"
+        detalhe_div = (
+            str(divida.get("status", "")).capitalize()
+            + (" · automática do banco" if automatica else "")
+            + (f" · maior já lido {mostra(original)}"
+               if automatica and original else
+               f" · original {mostra(original)}" if original
+               else ""))
+        if _linha_clicavel(
+                divida["credor"], detalhe_div,
+                mostra(atual) if atual else "a confirmar",
+                key=f"divida_abrir_{indice_div}_{divida['id']}",
+                classe_valor="negativo" if atual else "alerta"):
+            atual_aberta = st.session_state.get("divida_aberta")
+            st.session_state["divida_aberta"] = (
+                None if atual_aberta == chave_div_aberta
+                else chave_div_aberta)
+            st.rerun()
+        if st.session_state.get("divida_aberta") == chave_div_aberta:
+          with st.container(border=True):
+            detalhes = []
+            if automatica:
+                tipo_txt = (
+                    "fatura de cartão em aberto"
+                    if divida.get("tipo_automatica")
+                    == "fatura_cartao"
+                    else "fatura em aberto"
+                    if divida.get("tipo_automatica") == "fatura"
+                    else "saldo negativo")
+                detalhes.append(f"automática do banco · {tipo_txt}")
+                if divida.get("atualizado_em"):
+                    detalhes.append(
+                        "leitura de " + date.fromisoformat(
+                            str(divida["atualizado_em"])[:10]
+                        ).strftime("%d/%m/%Y"))
+                if divida.get("status") == "quitada":
+                    detalhes.append("encerrada automaticamente: a "
+                                    "conta voltou a positivo ou a "
+                                    "fatura foi paga")
+            if divida.get("data_negativacao"):
+                detalhes.append("negativada em " + date.fromisoformat(
+                    str(divida["data_negativacao"])[:10]
+                ).strftime("%d/%m/%Y"))
+            if int(divida.get("parcelas_total") or 0):
+                detalhes.append(
+                    f"acordo {int(divida.get('parcelas_pagas') or 0)}/"
+                    f"{int(divida['parcelas_total'])} parcelas de "
+                    f"{mostra(float(divida.get('valor_parcela') or 0))}")
+            if divida.get("vencimento"):
+                detalhes.append("próximo vencimento " + date.fromisoformat(
+                    str(divida["vencimento"])[:10]).strftime("%d/%m/%Y"))
+            if detalhes:
+                st.caption(" · ".join(detalhes))
+            if divida.get("observacao"):
+                st.caption(texto_md(divida["observacao"]))
+            if automatica:
+                st.caption("Valor somente leitura: vem do banco e "
+                           "atualiza na sincronização. Você pode "
+                           "anotar uma observação ou ocultar.")
+                if _painel_preguicoso(
+                        "Observação",
+                        f"obs_divida_aberta_{indice_div}"
+                        f"_{divida['id']}"):
+                    with st.form(
+                            f"obs_divida_{indice_div}_{divida['id']}"):
+                        obs = st.text_area(
+                            "Observação",
+                            value=divida.get("observacao") or "",
+                            max_chars=300,
+                            key=f"obs_texto_{indice_div}_{divida['id']}")
+                        if st.form_submit_button(
+                                "Salvar observação",
+                                width="stretch"):
+                            salvar_observacao_divida_automatica(
+                                divida, obs)
+                            flash("Observação salva.")
+                            st.rerun()
+                if st.button("Ocultar da lista",
+                             key=f"ocultar_divida_{indice_div}_{divida['id']}",
+                             width="stretch"):
+                    alterar_oculta_divida(divida, True)
+                    flash("Dívida automática ocultada: saiu da "
+                          "lista e do total.")
+                    st.rerun()
+            else:
+                if _painel_preguicoso(
+                        "Editar",
+                        f"editar_divida_aberta_{indice_div}"
+                        f"_{divida['id']}"):
+                    _form_divida(f"editar_{indice_div}_{divida['id']}", divida)
+                chave = (f"confirmar_excluir_divida_{indice_div}_"
+                         f"{divida['id']}")
+                if st.session_state.get(chave):
+                    if (exigir_reautenticacao(
+                                "excluir dívida",
+                                f"{indice_div}_{divida['id']}")
+                            and st.button(
+                                "Confirmar exclusão da dívida",
+                                key=f"excluir_divida_{indice_div}_{divida['id']}",
+                                type="primary", width="stretch")):
+                        excluir_divida(divida["id"])
+                        st.session_state.pop(chave, None)
+                        flash("Dívida excluída.")
+                        st.rerun()
+                elif st.button("Excluir dívida",
+                               key=f"excluir_divida_{indice_div}_{divida['id']}",
+                               width="stretch"):
+                    st.session_state[chave] = True
+                    st.rerun()
+
+    if ocultas:
+        if _painel_preguicoso(
+                f"Dívidas automáticas ocultas ({len(ocultas)})",
+                "dividas_ocultas"):
+            for indice_oculta, divida in enumerate(ocultas):
+                col_info, col_acao = st.columns([3, 2])
+                col_info.markdown(
+                    f"**{texto_md(divida['credor'])}** · "
+                    f"{mostra(float(divida.get('valor_atual') or 0))}")
+                if col_acao.button(
+                        "Mostrar de novo",
+                        key=f"mostrar_divida_{indice_oculta}_{divida['id']}",
+                        width="stretch"):
+                    alterar_oculta_divida(divida, False)
+                    flash("Dívida automática visível de novo.")
+                    st.rerun()
+
+    if _painel_preguicoso("Cadastrar nova dívida manual",
+                         "nova_divida"):
+        _form_divida("nova")
+
+    excluidas, _o = listar_dividas(incluir_excluidas=True)
+    excluidas = [d for d in excluidas if d.get("excluido_em")]
+    if excluidas:
+        if _painel_preguicoso(
+                f"Lixeira de dívidas ({len(excluidas)})",
+                "lixeira_dividas"):
+            for indice_excl_div, divida in enumerate(excluidas):
+                col_info, col_acao = st.columns([3, 2])
+                col_info.markdown(f"**{texto_md(divida['credor'])}**")
+                if col_acao.button("Restaurar",
+                                   key=f"restaurar_divida_{indice_excl_div}_{divida['id']}",
+                                   width="stretch"):
+                    restaurar_divida(divida["id"])
+                    flash("Dívida restaurada.")
+                    st.rerun()
+
+def aba_orcamento(lancamentos, categorias, ano, mes):
+    aba_categorias(lancamentos, categorias, ano, mes)
+    st.divider()
+    aba_recorrentes(lancamentos, ano, mes)
+    st.divider()
+    aba_projecao()
+
+
+# --------------------------------------------------------------------------
+# Premium: cálculos descritivos, insights, metas e simulações
+# --------------------------------------------------------------------------
+# Tudo aqui é cálculo sobre os dados reais do dono, com premissas
+# exibidas na tela. Nada é inventado: sem dado, o insight não aparece.
+
+def _mes_anterior(ano, mes):
+    return (ano - 1, 12) if mes == 1 else (ano, mes - 1)
+
+
+def resumo_mes(lancamentos, ano, mes, limites=None):
+    """Fotografia do mês: receitas, despesas, economizado, taxa."""
+    lancamentos = sem_transferencias_internas(lancamentos)
+    atual = do_mes(lancamentos, ano, mes)
+    receitas = soma(atual, "receita")
+    despesas = soma(atual, "despesa")
+    investimentos = soma(atual, "investimento")
+    economizado = receitas - despesas
+    ano_ant, mes_ant = _mes_anterior(ano, mes)
+    anterior = do_mes(lancamentos, ano_ant, mes_ant)
+    desp_ant = soma(anterior, "despesa")
+    rec_ant = soma(anterior, "receita")
+    limite_total = sum(float(v or 0) for v in (limites or {}).values())
+    return {
+        "receitas": round(receitas, 2), "despesas": round(despesas, 2),
+        "investimentos": round(investimentos, 2),
+        "economizado": round(economizado, 2),
+        "saldo_livre": round(receitas - despesas - investimentos, 2),
+        "taxa_economia": (economizado / receitas) if receitas > 0 else None,
+        "limite_total": round(limite_total, 2),
+        "orcamento_disponivel": (round(limite_total - despesas, 2)
+                                 if limite_total > 0 else None),
+        "despesas_mes_anterior": round(desp_ant, 2),
+        "receitas_mes_anterior": round(rec_ant, 2),
+        "variacao_despesas": ((despesas - desp_ant) / desp_ant
+                              if desp_ant > 0 else None),
+    }
+
+
+def detectar_assinaturas(lancamentos, minimo_meses=2):
+    """Descrições de despesa repetidas em meses diferentes com valor
+    parecido (variação até 25%): candidatas a assinatura/recorrente."""
+    grupos = defaultdict(list)
+    for lanc in sem_transferencias_internas(lancamentos):
+        if lanc["tipo"] != "despesa":
+            continue
+        chave = _normalizar_nome(mascarar_documentos(lanc["descricao"]))
+        if chave:
+            grupos[chave].append(lanc)
+    resultado = []
+    for chave, itens in grupos.items():
+        meses = {str(i["data"])[:7] for i in itens}
+        if len(meses) < minimo_meses:
+            continue
+        valores = [float(i["valor"]) for i in itens]
+        media = sum(valores) / len(valores)
+        if media <= 0 or (max(valores) - min(valores)) / media > 0.25:
+            continue
+        mensal = sum(valores) / len(meses)
+        resultado.append({
+            "descricao": mascarar_documentos(itens[0]["descricao"]),
+            "categoria": itens[0]["categoria"],
+            "meses": len(meses), "ocorrencias": len(itens),
+            "valor_medio": round(mensal, 2),
+            "custo_anual": round(mensal * 12, 2),
+            "ultima_data": max(str(i["data"])[:10] for i in itens),
+        })
+    return sorted(resultado, key=lambda a: -a["custo_anual"])
+
+
+def gastos_pequenos_recorrentes(lancamentos, ano, mes, teto=50.0):
+    """Compras pequenas repetidas no mês somadas por descrição."""
+    grupos = defaultdict(list)
+    for lanc in do_mes(sem_transferencias_internas(lancamentos), ano, mes):
+        if lanc["tipo"] == "despesa" and float(lanc["valor"]) <= teto:
+            chave = _normalizar_nome(mascarar_documentos(lanc["descricao"]))
+            if chave:
+                grupos[chave].append(lanc)
+    resultado = [{"descricao": mascarar_documentos(v[0]["descricao"]),
+                  "quantidade": len(v),
+                  "total": round(sum(float(i["valor"]) for i in v), 2)}
+                 for v in grupos.values() if len(v) >= 3]
+    return sorted(resultado, key=lambda g: -g["total"])
+
+
+def insights_financeiros(lancamentos, ano, mes, limites=None, hoje=None,
+                         reservas=None, saldo_total_bancos=None,
+                         dividas=None):
+    """Insights descritivos com os números que os sustentam."""
+    hoje = hoje or date.today()
+    limites = limites or {}
+    resumo = resumo_mes(lancamentos, ano, mes, limites)
+    insights = []
+    analise = analisar_gastos(lancamentos, ano, mes, hoje=hoje)
+    # Categoria acima do limite definido por ele.
+    gasto_cat = {c["nome"]: c["valor"] for c in analise["categorias"]}
+    for nome, limite in limites.items():
+        limite = float(limite or 0)
+        gasto = gasto_cat.get(nome, 0.0)
+        if limite > 0 and gasto > limite:
+            insights.append({
+                "tipo": "acima_do_orcamento", "titulo":
+                f"{nome} passou do limite",
+                "detalhe": f"Gastou {brl(gasto)} de um limite de "
+                           f"{brl(limite)} ({brl(gasto - limite)} acima)."})
+        elif limite > 0 and gasto >= 0.8 * limite:
+            insights.append({
+                "tipo": "perto_do_limite", "titulo":
+                f"{nome} perto do limite",
+                "detalhe": f"Gastou {brl(gasto)} de {brl(limite)} "
+                           f"({gasto / limite:.0%}); restam "
+                           f"{brl(limite - gasto)}."})
+    # Maior crescimento de categoria vs. mês anterior.
+    ano_ant, mes_ant = _mes_anterior(ano, mes)
+    ant = analisar_gastos(lancamentos, ano_ant, mes_ant, hoje=hoje)
+    gasto_ant = {c["nome"]: c["valor"] for c in ant["categorias"]}
+    crescimentos = []
+    for nome, valor in gasto_cat.items():
+        antes = gasto_ant.get(nome, 0.0)
+        if antes > 0 and valor > antes:
+            crescimentos.append((valor - antes, nome, valor, antes))
+    if crescimentos:
+        dif, nome, valor, antes = max(crescimentos)
+        insights.append({
+            "tipo": "crescimento", "titulo":
+            f"{nome} foi a categoria que mais cresceu",
+            "detalhe": f"De {brl(antes)} no mês anterior para "
+                       f"{brl(valor)} neste mês (+{brl(dif)}, "
+                       f"+{dif / antes:.0%})."})
+    # Assinaturas/recorrentes detectadas.
+    assinaturas = detectar_assinaturas(lancamentos)
+    if assinaturas:
+        total_anual = sum(a["custo_anual"] for a in assinaturas)
+        insights.append({
+            "tipo": "assinaturas", "titulo":
+            f"{len(assinaturas)} gasto(s) recorrente(s) detectado(s)",
+            "detalhe": "Somando os valores médios mensais, são cerca de "
+                       f"{brl(total_anual)} por ano. Confira na Análise "
+                       "se todos ainda fazem sentido."})
+    # Oportunidade quantificada (maior categoria flexível).
+    for eco in analise["economias"][:1]:
+        insights.append({
+            "tipo": "oportunidade", "titulo":
+            f"Reduzir {eco['categoria']} tem impacto mensurável",
+            "detalhe": f"Cortar {eco['percentual']:.0%} dessa categoria "
+                       f"neste mês liberaria {brl(eco['valor_mes'])} "
+                       f"({brl(eco['valor_ano'])} em 12 meses no mesmo "
+                       "ritmo). É a conta, com essa premissa."})
+    # Reservas: o que manda é o saldo livre (disponível - reservas).
+    if reservas:
+        resumo_r = resumo_reservas(reservas, saldo_total_bancos)
+        if resumo_r["total_reservado"] > 0:
+            if resumo_r["saldo_livre"] is not None:
+                detalhe_r = (
+                    f"Saldo disponível nos bancos "
+                    f"{brl(resumo_r['saldo_total'])} menos "
+                    f"{brl(resumo_r['total_reservado'])} reservado(s) "
+                    f"em {resumo_r['quantidade_ativas']} reserva(s) "
+                    f"ativa(s) = saldo livre de "
+                    f"{brl(resumo_r['saldo_livre'])}. Planeje pelo "
+                    "livre, não pelo total das contas.")
+                if resumo_r["livre_negativo"]:
+                    detalhe_r += (" Atenção: as reservas passam do "
+                                  "saldo disponível; falta dinheiro para "
+                                  "cobrir tudo que já tem destino.")
+            else:
+                detalhe_r = (
+                    f"{brl(resumo_r['total_reservado'])} já tem "
+                    f"destino em {resumo_r['quantidade_ativas']} "
+                    "reserva(s) ativa(s). Sincronize os bancos para "
+                    "ver o saldo livre (disponível menos reservas).")
+            insights.insert(0, {
+                "tipo": "reservas",
+                "titulo": "Saldo livre é disponível menos reservas",
+                "detalhe": detalhe_r})
+    # Dívidas: manuais + automáticas ativas. Cheque especial não
+    # entra porque nunca gera dívida automática; ocultas também não.
+    if dividas:
+        resumo_d = resumo_dividas(dividas)
+        if resumo_d["total_atual"] > 0:
+            insights.append({
+                "tipo": "dividas",
+                "titulo": "Total de dívidas em aberto",
+                "detalhe": (
+                    f"{brl(resumo_d['total_atual'])} em "
+                    f"{resumo_d['abertas']} dívida(s) aberta(s): "
+                    f"{brl(resumo_d['total_cartao'])} de faturas "
+                    "de cartão, "
+                    f"{brl(resumo_d['total_saldo_negativo'])} de "
+                    "saldo negativo e "
+                    f"{brl(resumo_d['total_manual'])} manuais. "
+                    "Cheque especial não entra nessa conta. "
+                    "Detalhes na seção Dívidas.")})
+    # Taxa de economia e projeção de fechamento.
+    if resumo["taxa_economia"] is not None:
+        insights.append({
+            "tipo": "taxa_economia", "titulo": "Taxa de economia do mês",
+            "detalhe": f"Economizou {brl(resumo['economizado'])} de "
+                       f"{brl(resumo['receitas'])} de receita "
+                       f"({resumo['taxa_economia']:.0%})."})
+    if analise["projecao_ritmo"] is not None and resumo["receitas"] > 0:
+        fechamento = resumo["receitas"] - analise["projecao_ritmo"]
+        insights.append({
+            "tipo": "projecao", "titulo": "Projeção de fechamento",
+            "detalhe": "Mantido o ritmo diário de gasto, as despesas "
+                       f"fecham perto de {brl(analise['projecao_ritmo'])}"
+                       f" e sobram cerca de {brl(fechamento)} da receita "
+                       "do mês. Contas fixas ainda não vencidas podem "
+                       "mudar esse número."})
+    return insights
+
+
+def simular_cenario(receita_mensal, despesa_mensal, corte_percentual,
+                    meses, aporte_extra=0.0):
+    """Cenário simples e transparente, premissas constantes."""
+    receita = max(0.0, float(receita_mensal or 0))
+    despesa = max(0.0, float(despesa_mensal or 0))
+    corte = min(max(float(corte_percentual or 0), 0.0), 0.9)
+    meses = max(1, min(int(meses), 120))
+    sobra_atual = receita - despesa
+    sobra_cenario = receita - despesa * (1 - corte) + float(aporte_extra)
+    return {
+        "sobra_atual_mensal": round(sobra_atual, 2),
+        "sobra_cenario_mensal": round(sobra_cenario, 2),
+        "ganho_mensal": round(sobra_cenario - sobra_atual, 2),
+        "acumulado_atual": round(sobra_atual * meses, 2),
+        "acumulado_cenario": round(sobra_cenario * meses, 2),
+        "meses": meses,
+        "capacidade_investimento": round(max(sobra_cenario, 0.0), 2),
+    }
+
+
+def sugerir_categoria(descricao, lancamentos):
+    """Categoria mais usada para descrições parecidas no histórico."""
+    alvo = _normalizar_nome(descricao)
+    if not alvo:
+        return None
+    contagem = defaultdict(int)
+    for lanc in lancamentos:
+        nome = _normalizar_nome(lanc.get("descricao"))
+        if nome and (nome in alvo or alvo in nome):
+            contagem[lanc["categoria"]] += 1
+    if not contagem:
+        return None
+    return max(contagem, key=contagem.get)
+
+
+def resumo_semanal(lancamentos, hoje=None):
+    hoje = hoje or date.today()
+    inicio = hoje - timedelta(days=6)
+    semana = [l for l in sem_transferencias_internas(lancamentos)
+              if inicio.isoformat() <= str(l["data"])[:10]
+              <= hoje.isoformat()]
+    despesas = [l for l in semana if l["tipo"] == "despesa"]
+    por_cat = defaultdict(float)
+    for lanc in despesas:
+        por_cat[lanc["categoria"]] += float(lanc["valor"])
+    return {
+        "inicio": inicio.isoformat(), "fim": hoje.isoformat(),
+        "receitas": round(soma(semana, "receita"), 2),
+        "despesas": round(soma(semana, "despesa"), 2),
+        "quantidade_despesas": len(despesas),
+        "maior_categoria": (max(por_cat, key=por_cat.get)
+                            if por_cat else None),
+        "maior_categoria_valor": (round(max(por_cat.values()), 2)
+                                  if por_cat else 0.0),
+    }
+
+
+def relatorio_mensal(lancamentos, ano, mes, limites=None):
+    resumo = resumo_mes(lancamentos, ano, mes, limites)
+    analise = analisar_gastos(lancamentos, ano, mes)
+    linhas = [
+        f"Relatório de {MESES_PT[mes - 1]} de {ano}",
+        f"Receitas: {brl(resumo['receitas'])}",
+        f"Despesas: {brl(resumo['despesas'])}",
+        f"Investido: {brl(resumo['investimentos'])}",
+        f"Economizado: {brl(resumo['economizado'])}"
+        + (f" ({resumo['taxa_economia']:.0%} da receita)"
+           if resumo["taxa_economia"] is not None else ""),
+    ]
+    if analise["categorias"]:
+        linhas.append("Maiores categorias: " + "; ".join(
+            f"{c['nome']} {brl(c['valor'])} ({c['percentual']:.0%})"
+            for c in analise["categorias"][:5]))
+    if resumo["variacao_despesas"] is not None:
+        linhas.append(
+            "Despesas vs. mês anterior: "
+            f"{resumo['variacao_despesas']:+.0%} "
+            f"({brl(resumo['despesas_mes_anterior'])} → "
+            f"{brl(resumo['despesas'])}).")
+    return "\n".join(linhas)
+
+
+# ---- Metas financeiras ----
+
+def validar_meta(nome, valor_alvo, valor_acumulado=0.0,
+                 contribuicao_mensal=0.0, prazo=None):
+    nome = _texto_seguro(nome, 80)
+    if not nome:
+        raise ValueError("dê um nome à meta")
+    alvo = _valor_opcional(valor_alvo)
+    if alvo <= 0:
+        raise ValueError("o valor-alvo precisa ser maior que zero")
+    prazo_iso = None
+    if prazo:
+        prazo_iso = date.fromisoformat(str(prazo)[:10]).isoformat()
+    return {"nome": nome, "valor_alvo": alvo,
+            "valor_acumulado": _valor_opcional(valor_acumulado),
+            "contribuicao_mensal": _valor_opcional(contribuicao_mensal),
+            "prazo": prazo_iso}
+
+
+def projecao_meta(meta, hoje=None):
+    hoje = hoje or date.today()
+    alvo = float(meta.get("valor_alvo") or 0)
+    acumulado = float(meta.get("valor_acumulado") or 0)
+    mensal = float(meta.get("contribuicao_mensal") or 0)
+    falta = max(alvo - acumulado, 0.0)
+    progresso = min(acumulado / alvo, 1.0) if alvo > 0 else 0.0
+    meses = None
+    conclusao = None
+    if falta == 0:
+        meses, conclusao = 0, hoje.isoformat()
+    elif mensal > 0:
+        meses = math.ceil(falta / mensal)
+        ano = hoje.year + (hoje.month - 1 + meses) // 12
+        mes = (hoje.month - 1 + meses) % 12 + 1
+        dia = min(hoje.day, calendar.monthrange(ano, mes)[1])
+        conclusao = date(ano, mes, dia).isoformat()
+    necessaria = None
+    if meta.get("prazo") and falta > 0:
+        prazo = date.fromisoformat(str(meta["prazo"])[:10])
+        meses_prazo = max((prazo.year - hoje.year) * 12
+                          + prazo.month - hoje.month, 0)
+        necessaria = (round(falta / meses_prazo, 2)
+                      if meses_prazo > 0 else falta)
+    return {"progresso": progresso, "falta": round(falta, 2),
+            "meses_restantes": meses, "conclusao_estimada": conclusao,
+            "contribuicao_necessaria": necessaria}
+
+
+def _metas_locais(incluir_excluidas=False):
+    conn = conectar()
+    filtro = "" if incluir_excluidas else "WHERE excluido_em IS NULL"
+    linhas = conn.execute(
+        f"SELECT * FROM metas {filtro}"
+        " ORDER BY prazo IS NULL, prazo, nome").fetchall()
+    conn.close()
+    return [dict(l) for l in linhas]
+
+
+def listar_metas(incluir_excluidas=False):
+    """(metas, origem); tabela ausente degrada para local com aviso."""
+    if USA_SUPABASE:
+        try:
+            linhas = _supabase_listar_paginado(
+                "metas?select=*&order=id",
+                LEITURA_MAXIMA_SECUNDARIA, "metas")
+            return ([dict(m) for m in linhas
+                     if incluir_excluidas
+                     or not m.get("excluido_em")], "supabase")
+        except Exception:
+            _avisar_dados("A tabela de metas ainda não existe no "
+                          "banco permanente; metas ficam locais até "
+                          "rodar o SQL de atualização na seção Dados.")
+            return (_metas_locais(incluir_excluidas),
+                    "local-fallback")
+    return _metas_locais(incluir_excluidas), "local"
+
+
+def salvar_meta(registro, meta_id=None):
+    registro = validar_meta(**registro)
+    if USA_SUPABASE:
+        try:
+            if meta_id:
+                _supabase_request("PATCH", f"metas?id=eq.{int(meta_id)}",
+                                  registro)
+            else:
+                _supabase_request("POST", "metas", registro)
+            return "supabase"
+        except Exception:
+            pass  # tabela ausente: local, com aviso na listagem
+    conn = conectar()
+    colunas = list(registro)
+    if meta_id:
+        conn.execute(
+            "UPDATE metas SET " + ", ".join(f"{c} = ?" for c in colunas)
+            + " WHERE id = ?",
+            [registro[c] for c in colunas] + [int(meta_id)])
+    else:
+        conn.execute(
+            f"INSERT INTO metas ({', '.join(colunas)}) VALUES"
+            f" ({', '.join('?' for _ in colunas)})",
+            [registro[c] for c in colunas])
+    conn.commit()
+    conn.close()
+    return "local-fallback" if USA_SUPABASE else "local"
+
+
+def restaurar_meta(meta_id):
+    if USA_SUPABASE:
+        try:
+            _supabase_request(
+                "PATCH", f"metas?id=eq.{int(meta_id)}",
+                {"excluido_em": None})
+            return
+        except Exception:
+            pass
+    conn = conectar()
+    conn.execute("UPDATE metas SET excluido_em = NULL WHERE id = ?",
+                 (int(meta_id),))
+    conn.commit()
+    conn.close()
+
+
+def excluir_meta(meta_id):
+    quando = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if USA_SUPABASE:
+        try:
+            _supabase_request("PATCH", f"metas?id=eq.{int(meta_id)}",
+                              {"excluido_em": quando})
+            return
+        except Exception:
+            try:
+                _supabase_request("DELETE", f"metas?id=eq.{int(meta_id)}")
+                return
+            except Exception:
+                pass
+    conn = conectar()
+    conn.execute("UPDATE metas SET excluido_em = ? WHERE id = ?",
+                 (quando, int(meta_id)))
+    conn.commit()
+    conn.close()
+
+
+# ---- Reservas (dinheiro comprometido) ----
+# Regra do dono: saldo livre = saldo total dos bancos - reservas
+# ativas. Dinheiro guardado para um destino (aluguel, uma pessoa,
+# uma conta futura) existe na conta, mas NÃO é livre. Persistência:
+# tabela "reservas" no Supabase (SQL em docs/supabase-schema.sql,
+# RLS sem políticas); sem a tabela, degrada para local com aviso,
+# igual às metas. Nenhuma reserva pré-carregada no código.
+
+def _reservas_locais(incluir_excluidas=False):
+    conn = conectar()
+    linhas = conn.execute(
+        "SELECT * FROM reservas"
+        " ORDER BY (status = 'usada'), data_prevista IS NULL,"
+        " data_prevista, nome").fetchall()
+    conn.close()
+    resultado = [dict(l) for l in linhas]
+    if not incluir_excluidas:
+        resultado = [r for r in resultado if not r.get("excluido_em")]
+    return resultado
+
+
+def listar_reservas(incluir_excluidas=False):
+    """(reservas, origem); tabela ausente degrada para local."""
+    if USA_SUPABASE:
+        try:
+            linhas = _supabase_listar_paginado(
+                "reservas?select=*&order=id",
+                LEITURA_MAXIMA_SECUNDARIA, "reservas")
+            resultado = [dict(r) for r in linhas]
+            if not incluir_excluidas:
+                resultado = [r for r in resultado
+                             if not r.get("excluido_em")]
+            resultado.sort(key=lambda r: (
+                r.get("status") == "usada",
+                r.get("data_prevista") is None,
+                str(r.get("data_prevista") or ""),
+                str(r.get("nome") or "")))
+            return aplicar_nomes_bancos_reservas(resultado), "supabase"
+        except Exception:
+            _avisar_dados("A tabela de reservas ainda não existe no "
+                          "banco permanente; reservas ficam locais "
+                          "até rodar o SQL de atualização na seção "
+                          "Dados.")
+            return (aplicar_nomes_bancos_reservas(
+                        _reservas_locais(incluir_excluidas)),
+                    "local-fallback")
+    return (aplicar_nomes_bancos_reservas(
+                _reservas_locais(incluir_excluidas)), "local")
+
+
+def salvar_reserva(registro, reserva_id=None):
+    registro = validar_reserva(**registro)
+    if USA_SUPABASE:
+        try:
+            if reserva_id:
+                _supabase_request("PATCH",
+                                  f"reservas?id=eq.{int(reserva_id)}",
+                                  registro)
+            else:
+                _supabase_request("POST", "reservas", registro)
+            registrar_auditoria("reserva_salva", "")
+            return "supabase"
+        except Exception:
+            pass  # tabela ausente: local, com aviso na listagem
+    conn = conectar()
+    colunas = list(registro)
+    if reserva_id:
+        conn.execute(
+            "UPDATE reservas SET " + ", ".join(f"{c} = ?" for c in colunas)
+            + " WHERE id = ?",
+            [registro[c] for c in colunas] + [int(reserva_id)])
+    else:
+        conn.execute(
+            f"INSERT INTO reservas ({', '.join(colunas)}) VALUES"
+            f" ({', '.join('?' for _ in colunas)})",
+            [registro[c] for c in colunas])
+    conn.commit()
+    conn.close()
+    registrar_auditoria("reserva_salva", "")
+    return "local-fallback" if USA_SUPABASE else "local"
+
+
+def alterar_status_reserva(reserva_id, status):
+    """Marca como usada (sai do cálculo) ou reativa."""
+    if status not in STATUS_RESERVA:
+        raise ValueError("status inválido")
+    if USA_SUPABASE:
+        try:
+            _supabase_request("PATCH",
+                              f"reservas?id=eq.{int(reserva_id)}",
+                              {"status": status})
+            registrar_auditoria(f"reserva_{status}", "")
+            return
+        except Exception:
+            pass
+    conn = conectar()
+    conn.execute("UPDATE reservas SET status = ? WHERE id = ?",
+                 (status, int(reserva_id)))
+    conn.commit()
+    conn.close()
+    registrar_auditoria(f"reserva_{status}", "")
+
+
+def excluir_reserva(reserva_id):
+    """Soft-delete (lixeira), igual a dívidas e metas."""
+    quando = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if USA_SUPABASE:
+        try:
+            _supabase_request("PATCH",
+                              f"reservas?id=eq.{int(reserva_id)}",
+                              {"excluido_em": quando})
+            registrar_auditoria("reserva_excluida", "lixeira")
+            return
+        except Exception:
+            try:
+                _supabase_request(
+                    "DELETE", f"reservas?id=eq.{int(reserva_id)}")
+                registrar_auditoria("reserva_excluida",
+                                    "definitivo-sem-coluna")
+                return
+            except Exception:
+                pass
+    conn = conectar()
+    conn.execute("UPDATE reservas SET excluido_em = ? WHERE id = ?",
+                 (quando, int(reserva_id)))
+    conn.commit()
+    conn.close()
+    registrar_auditoria("reserva_excluida", "lixeira")
+
+
+def restaurar_reserva(reserva_id):
+    if USA_SUPABASE:
+        try:
+            _supabase_request("PATCH",
+                              f"reservas?id=eq.{int(reserva_id)}",
+                              {"excluido_em": None})
+            registrar_auditoria("reserva_restaurada", "")
+            return
+        except Exception:
+            pass
+    conn = conectar()
+    conn.execute("UPDATE reservas SET excluido_em = NULL WHERE id = ?",
+                 (int(reserva_id),))
+    conn.commit()
+    conn.close()
+    registrar_auditoria("reserva_restaurada", "")
+
+
+def resumo_reservas(reservas, saldo_total=None):
+    """Total reservado e saldo livre (função pura, testável).
+
+    saldo livre = saldo total dos bancos - reservas ATIVAS.
+    Reserva usada é histórico e não entra na conta. Livre negativo
+    (reservas maiores que o total) é devolvido como está, para a
+    tela destacar, nunca escondido nem zerado.
+    """
+    ativas = [r for r in reservas
+              if r.get("status", "ativa") == "ativa"
+              and not r.get("excluido_em")]
+    usadas = [r for r in reservas
+              if r.get("status") == "usada"
+              and not r.get("excluido_em")]
+    total_reservado = round(
+        sum(float(r.get("valor") or 0) for r in ativas), 2)
+    resultado = {
+        "ativas": ativas,
+        "usadas": usadas,
+        "total_reservado": total_reservado,
+        "quantidade_ativas": len(ativas),
+        "saldo_total": (round(float(saldo_total), 2)
+                        if saldo_total is not None else None),
+        "saldo_livre": None,
+        "livre_negativo": False,
+        "percentual_reservado": None,
+    }
+    if saldo_total is not None:
+        livre = round(float(saldo_total) - total_reservado, 2)
+        resultado["saldo_livre"] = livre
+        resultado["livre_negativo"] = livre < 0
+        if float(saldo_total) > 0:
+            resultado["percentual_reservado"] = (
+                total_reservado / float(saldo_total))
+    return resultado
+
+
+def composicao_saldo_livre(resumo_saldos, resumo_r):
+    """De onde vêm Disponível, Reservado e Saldo livre (pura).
+
+    Linhas conta a conta somando exatamente os cartões: contas
+    disponíveis e cheque especial compõem o disponível; contas
+    fora (não é saldo livre/ignorar) são listadas à parte, sem
+    somar; reservas ativas compõem o reservado; livre é a conta
+    disponível − reservado. "fecha" confere cada soma.
+    """
+    dentro, fora = [], []
+    for banco in (resumo_saldos or {}).get("por_banco") or []:
+        for conta in banco.get("contas") or []:
+            linha = {
+                "banco": conta["banco"],
+                "banco_original": conta.get("banco_original") or "",
+                "rotulo": conta["rotulo"],
+                "saldo": round(float(conta["saldo"]), 2),
+                "classe": conta["classe"],
+                "classe_rotulo": CLASSES_CONTA[conta["classe"]],
+                "motivo": conta.get("motivo") or "",
+                "cheque_especial": conta["classe"]
+                == "cheque_especial",
+            }
+            if conta["classe"] in ("disponivel",
+                                   "cheque_especial"):
+                dentro.append(linha)
+            else:
+                fora.append(linha)
+    reservado_linhas = [{
+        "nome": reserva.get("nome") or "Reserva",
+        "banco": reserva.get("banco") or "",
+        "data_prevista": reserva.get("data_prevista"),
+        "valor": round(float(reserva.get("valor") or 0), 2),
+    } for reserva in (resumo_r or {}).get("ativas") or []]
+    disponivel = round(float(
+        (resumo_r or {}).get("saldo_total") or 0), 2)
+    reservado = round(float(
+        (resumo_r or {}).get("total_reservado") or 0), 2)
+    livre = (resumo_r or {}).get("saldo_livre")
+    livre = round(float(livre), 2) if livre is not None else None
+    soma_dentro = round(sum(l["saldo"] for l in dentro), 2)
+    soma_fora = round(sum(l["saldo"] for l in fora), 2)
+    soma_reservado = round(
+        sum(l["valor"] for l in reservado_linhas), 2)
+    return {
+        "dentro": dentro, "fora": fora,
+        "reservas": reservado_linhas,
+        "disponivel": disponivel, "reservado": reservado,
+        "livre": livre,
+        "soma_dentro": soma_dentro, "soma_fora": soma_fora,
+        "soma_reservado": soma_reservado,
+        "fecha_disponivel": soma_dentro == disponivel,
+        "fecha_reservado": soma_reservado == reservado,
+        "fecha_livre": (livre is not None
+                        and round(disponivel - reservado, 2)
+                        == livre),
+    }
+
+
+def _rotulo_classe_conta(conta):
+    """Classificação em linguagem da tela, cartão/fatura à parte."""
+    classe = conta.get("classe") or "disponivel"
+    tipo = str(conta.get("tipo_conta") or "").upper()
+    if classe == "nao_livre" and ("CREDIT" in tipo
+                                  or "Fatura" in str(
+                                      conta.get("motivo") or "")):
+        return "Cartão/fatura (não é saldo livre)"
+    return CLASSES_CONTA.get(classe, classe)
+
+
+def ultimos_valores_disponiveis(saldos, classificacoes=None,
+                                reservas=None, banco_filtro=None):
+    """Últimos valores: individuais primeiro, agregados depois.
+
+    Função pura sobre o resumo de saldos: cada conta com banco,
+    rótulo mascarado, tipo, saldo mais recente, data/hora da
+    última sincronização daquela conexão, classificação e se
+    entra no agregado. Ordenação: primeiro quem entra no
+    disponível, depois quem fica fora; em cada grupo, maior
+    valor primeiro (desempate por banco e conta). Os agregados
+    fecham com os cartões: disponível, fora do disponível,
+    reservado e saldo livre (reservado/livre só com reservas).
+    Com banco_filtro, individuais e agregados de banco são só
+    daquele banco; reservado/livre continuam globais e rotulados.
+    """
+    resumo_saldos = resumo_saldos_bancos(saldos, classificacoes)
+    individuais = []
+    for banco in resumo_saldos["por_banco"]:
+        if banco_filtro and banco["banco"] != banco_filtro:
+            continue
+        for conta in banco["contas"]:
+            entra = conta["classe"] in ("disponivel",
+                                        "cheque_especial")
+            individuais.append({
+                "indice": banco.get("indice"),
+                "banco": conta["banco"],
+                "banco_original": conta.get("banco_original") or "",
+                "rotulo": conta["rotulo"],
+                "tipo_conta": conta.get("tipo_conta") or "",
+                "tipo_rotulo": _descricao_tipo_conta(
+                    conta.get("tipo_conta")),
+                "saldo": round(float(conta["saldo"]), 2),
+                "hash": conta.get("hash") or "",
+                "classe": conta["classe"],
+                "classe_rotulo": _rotulo_classe_conta(conta),
+                "motivo": conta.get("motivo") or "",
+                "entra_no_disponivel": entra,
+                "quando": banco.get("quando"),
+                "limite": conta.get("limite"),
+                "limite_disponivel": conta.get(
+                    "limite_disponivel"),
+            })
+    individuais.sort(key=lambda c: (
+        0 if c["entra_no_disponivel"] else 1,
+        -c["saldo"], c["banco"].lower(), c["rotulo"].lower()))
+    dentro = [c for c in individuais if c["entra_no_disponivel"]]
+    fora = [c for c in individuais
+            if not c["entra_no_disponivel"]]
+    disponivel = round(sum(c["saldo"] for c in dentro), 2)
+    fora_total = round(sum(c["saldo"] for c in fora), 2)
+    motivos_fora = []
+    for conta in fora:
+        motivo = conta["motivo"] or conta["classe_rotulo"]
+        if motivo not in motivos_fora:
+            motivos_fora.append(motivo)
+    agregados = {
+        "disponivel": disponivel,
+        "fora_total": fora_total,
+        "motivos_fora": motivos_fora,
+        "reservado": None,
+        "livre": None,
+        "disponivel_global": resumo_saldos["disponivel_total"],
+        "fora_global": resumo_saldos["fora_total"],
+    }
+    if reservas is not None:
+        resumo_r = resumo_reservas(
+            reservas, resumo_saldos["disponivel_total"]
+            if resumo_saldos["tem_saldos"] else None)
+        agregados["reservado"] = resumo_r["total_reservado"]
+        agregados["livre"] = resumo_r["saldo_livre"]
+    return {
+        "tem_saldos": bool(individuais),
+        "individuais": individuais,
+        "dentro": dentro,
+        "fora": fora,
+        "agregados": agregados,
+        "fecha_disponivel": disponivel == round(
+            sum(c["saldo"] for c in dentro), 2),
+        "fecha_fora": fora_total == round(
+            sum(c["saldo"] for c in fora), 2),
+        "fecha_livre": (
+            agregados["livre"] is not None
+            and round(agregados["disponivel_global"]
+                      - agregados["reservado"], 2)
+            == agregados["livre"]),
+    }
+
+
+def reserva_correspondente(lancamento, reservas):
+    """Reserva ativa obviamente ligada a uma conta a vencer.
+
+    Só casa quando é óbvio: mesmo valor (centavo a centavo) E nome
+    da reserva contido na descrição/categoria da conta (ou o
+    contrário), sem acento/caixa. Sem isso, devolve None: vínculo
+    não se inventa.
+    """
+    valor = round(float(lancamento.get("valor") or 0), 2)
+    texto = _normalizar_nome(
+        f"{lancamento.get('descricao', '')} "
+        f"{lancamento.get('categoria', '')}")
+    for reserva in reservas:
+        if reserva.get("status", "ativa") != "ativa":
+            continue
+        if reserva.get("excluido_em"):
+            continue
+        if round(float(reserva.get("valor") or 0), 2) != valor:
+            continue
+        nome = _normalizar_nome(reserva.get("nome", ""))
+        if nome and (nome in texto or texto in nome):
+            return reserva
+    return None
+
+
+# ---- UI premium: dashboard, planejamento, metas, insights ----
+
+def _cartao_insight(insight):
+    detalhe = insight["detalhe"]
+    if st.session_state.get("ocultar_valores"):
+        # Ocultar valores cobre também os números dos insights
+        # (incluindo reservas e saldo livre citados no texto).
+        detalhe = re.sub(r"-?R\$ [\d.]+,\d{2}", "R$ •••••", detalhe)
+    st.markdown(
+        f"""<div class="linha-analise"><div>
+        <strong>{html.escape(insight['titulo'])}</strong><br>
+        <span class="quando">{html.escape(detalhe)}</span>
+        </div></div>""", unsafe_allow_html=True)
+
+
+def secao_dashboard_extra(lancamentos, ano, mes):
+    """Economizado, taxa, orçamento, comparação, metas e alertas."""
+    config = carregar_config()
+    limites = config["categorias"]
+    resumo = resumo_mes(lancamentos, ano, mes, limites)
+    ocultar = bool(st.session_state.get("ocultar_valores"))
+    mostra = lambda v: "R$ •••••" if ocultar else brl(v)  # noqa: E731
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Economizado no mês", mostra(resumo["economizado"]))
+    col2.metric("Taxa de economia",
+                f"{resumo['taxa_economia']:.0%}"
+                if resumo["taxa_economia"] is not None else "—")
+    col3.metric("Orçamento disponível",
+                mostra(resumo["orcamento_disponivel"])
+                if resumo["orcamento_disponivel"] is not None else "—",
+                help="Soma dos limites por categoria menos as "
+                     "despesas do mês. Defina limites no Planejamento.")
+    _botao_detalhe(col1, "Ver de onde vem o economizado", "economizado")
+    _botao_detalhe(col2, "Ver de onde vem a taxa de economia", "taxa_economia")
+    _botao_detalhe(col3, "Ver de onde vem o orçamento disponível", "orcamento")
+    detalhe_extra = st.session_state.get("detalhe_dashboard")
+    if detalhe_extra in ("economizado", "taxa_economia",
+                         "orcamento"):
+        with st.container(border=True):
+            if detalhe_extra == "economizado":
+                st.markdown("### De onde vem o economizado")
+                _linha_composicao("Receitas do mês", "",
+                                  mostra(resumo["receitas"]))
+                _linha_composicao("Menos: despesas do mês", "",
+                                  "− " + mostra(resumo["despesas"]))
+                _linha_composicao(
+                    "Economizado no mês", "receitas − despesas",
+                    mostra(resumo["economizado"]), forte=True)
+                st.caption(
+                    "Investimento do mês: "
+                    f"{mostra(resumo['investimentos'])} (não entra "
+                    "nesta conta; a sobra com investimento aparece "
+                    "na Visão).")
+            elif detalhe_extra == "taxa_economia":
+                st.markdown("### De onde vem a taxa de economia")
+                _linha_composicao("Economizado no mês", "",
+                                  mostra(resumo["economizado"]))
+                _linha_composicao("Receitas do mês", "",
+                                  mostra(resumo["receitas"]))
+                _linha_composicao(
+                    "Taxa de economia",
+                    "economizado ÷ receitas",
+                    (f"{resumo['taxa_economia']:.0%}"
+                     if resumo["taxa_economia"] is not None
+                     else "—"), forte=True)
+            else:
+                st.markdown("### De onde vem o orçamento "
+                            "disponível")
+                _linha_composicao(
+                    "Limites por categoria (soma)", "",
+                    mostra(resumo["limite_total"]))
+                _linha_composicao("Menos: despesas do mês", "",
+                                  "− " + mostra(resumo["despesas"]))
+                _linha_composicao(
+                    "Orçamento disponível",
+                    "limites − despesas",
+                    (mostra(resumo["orcamento_disponivel"])
+                     if resumo["orcamento_disponivel"] is not None
+                     else "—"), forte=True)
+                if resumo["limite_total"] <= 0:
+                    st.caption("Sem limites definidos ainda: "
+                               "defina no Planejamento.")
+            if st.button("Fechar",
+                         key=f"detalhe_fechar_{detalhe_extra}",
+                         width="stretch"):
+                st.session_state["detalhe_dashboard"] = None
+                st.rerun()
+    if resumo["variacao_despesas"] is not None:
+        st.caption(
+            f"Despesas {resumo['variacao_despesas']:+.0%} vs. mês "
+            f"anterior ({mostra(resumo['despesas_mes_anterior'])} → "
+            f"{mostra(resumo['despesas'])}).")
+    metas, _origem = listar_metas()
+    if metas:
+        st.subheader("Metas")
+        for meta in metas[:3]:
+            proj = projecao_meta(meta)
+            st.markdown(
+                f"**{texto_md(meta['nome'])}** · "
+                f"{mostra(float(meta['valor_acumulado'] or 0))} de "
+                f"{mostra(float(meta['valor_alvo'] or 0))}")
+            st.progress(proj["progresso"],
+                        text=f"{proj['progresso']:.0%} concluído")
+    reservas_dash, _o = listar_reservas()
+    dividas_dash, _od = listar_dividas()
+    disponivel_dash, _rs = saldo_disponivel_bancos()
+    insights = insights_financeiros(
+        lancamentos, ano, mes, limites, reservas=reservas_dash,
+        saldo_total_bancos=disponivel_dash, dividas=dividas_dash)
+    alertas = [i for i in insights
+               if i["tipo"] in ("acima_do_orcamento", "perto_do_limite",
+                                "reservas")]
+    if alertas:
+        st.subheader("Alertas")
+        for insight in alertas[:3]:
+            _cartao_insight(insight)
+    outros = [i for i in insights if i not in alertas]
+    if outros:
+        st.subheader("Leitura do mês")
+        for insight in outros[:3]:
+            _cartao_insight(insight)
+
+
+def _form_reserva(prefixo, reserva=None, bancos_conhecidos=None):
+    """Formulário de reserva. bancos_conhecidos: opções de
+    opcoes_bancos_conhecidos() (nome resolvido + pista da conta
+    quando ainda genérico); lista de nomes simples também vale."""
+    reserva = reserva or {}
+    opcoes_banco = []
+    for item in bancos_conhecidos or []:
+        if isinstance(item, dict):
+            opcoes_banco.append(item)
+        elif item:
+            opcoes_banco.append({
+                "valor": str(item), "rotulo": str(item),
+                "generico": _eh_nome_generico_banco(item),
+                "indice": None, "pista": ""})
+    with st.form(f"form_reserva_{prefixo}"):
+        nome = st.text_input(
+            "Nome / destino", value=reserva.get("nome", ""),
+            placeholder="Ex.: aluguel do mês que vem",
+            max_chars=80, key=f"{prefixo}_nome")
+        col1, col2 = st.columns(2)
+        valor = col1.number_input(
+            "Valor reservado (R$)", min_value=0.0,
+            max_value=VALOR_MAXIMO,
+            value=float(reserva.get("valor") or 0), step=50.0,
+            format="%.2f", key=f"{prefixo}_valor")
+        data_prevista = col2.date_input(
+            "Data prevista de uso (opcional)",
+            value=(date.fromisoformat(str(reserva["data_prevista"])[:10])
+                   if reserva.get("data_prevista") else None),
+            key=f"{prefixo}_data")
+        # Valor interno único por conexão; o que se grava é o
+        # nome resolvido. Banco genérico mostra a pista das
+        # contas no rótulo, para identificar qual é qual.
+        valores = [o["valor"] for o in opcoes_banco]
+        opcoes = [""] + [f"conexao:{i}"
+                         for i in range(len(opcoes_banco))] \
+            + ["Outro (escrever abaixo)"]
+        rotulos_opcoes = {"": "Não informar",
+                          "Outro (escrever abaixo)":
+                          "Outro (escrever abaixo)"}
+        for i, opcao_banco in enumerate(opcoes_banco):
+            rotulos_opcoes[f"conexao:{i}"] = opcao_banco["rotulo"]
+        atual = reserva.get("banco") or ""
+        indice = (1 + valores.index(atual) if atual in valores
+                  else len(opcoes) - 1 if atual else 0)
+        banco_sel = st.selectbox(
+            "Onde está guardado", opcoes, index=indice,
+            format_func=lambda o: rotulos_opcoes.get(o, o),
+            key=f"{prefixo}_banco")
+        if any(o["generico"] for o in opcoes_banco):
+            st.caption(
+                "Banco sem nome aparece com a pista das contas "
+                "(final e tipo). Para ver o nome da instituição "
+                "aqui, nomeie uma vez em “Nome deste banco”, na "
+                "seção Banco.")
+        banco_outro = st.text_input(
+            "Banco/conta (se escolheu Outro)",
+            value=atual if atual and atual not in valores
+            else "", max_chars=80, key=f"{prefixo}_banco_outro")
+        observacao = st.text_input(
+            "Observação (opcional)",
+            value=reserva.get("observacao") or "", max_chars=300,
+            key=f"{prefixo}_obs")
+        if st.form_submit_button(
+                "Salvar reserva", type="primary",
+                width="stretch"):
+            if banco_sel == "Outro (escrever abaixo)":
+                banco = banco_outro.strip()
+            elif str(banco_sel).startswith("conexao:"):
+                banco = opcoes_banco[
+                    int(str(banco_sel).split(":", 1)[1])]["valor"]
+            else:
+                banco = ""
+            try:
+                salvar_reserva(
+                    {"nome": nome, "valor": valor, "banco": banco,
+                     "data_prevista": data_prevista,
+                     "observacao": observacao,
+                     "status": reserva.get("status") or "ativa"},
+                    reserva.get("id"))
+                flash("Reserva salva. O saldo livre já desconta "
+                      "este valor.")
+                st.rerun()
+            except ValueError as erro:
+                st.error(str(erro))
+
+
+def aba_reservas():
+    st.subheader("Reservas")
+    st.caption(
+        "Dinheiro que já tem destino não é saldo livre. Cadastre aqui "
+        "o que está guardado nas contas para um fim certo e o "
+        "dashboard passa a mostrar: saldo livre = disponível nos bancos "
+        "menos reservas ativas.")
+    ocultar = bool(st.session_state.get("ocultar_valores"))
+    mostra = lambda v: "R$ •••••" if ocultar else brl(v)  # noqa: E731
+    reservas, origem = listar_reservas()
+    saldos = carregar_saldos_bancos()
+    disponivel_res, resumo_saldos_res = saldo_disponivel_bancos(saldos)
+    resumo = resumo_reservas(reservas, disponivel_res)
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Disponível nos bancos",
+                mostra(resumo["saldo_total"])
+                if resumo["saldo_total"] is not None else "—",
+                help="Sincronize na seção Banco para atualizar.")
+    col2.metric("Reservado", mostra(resumo["total_reservado"]))
+    col3.metric("Saldo livre",
+                mostra(resumo["saldo_livre"])
+                if resumo["saldo_livre"] is not None else "—")
+    if resumo["livre_negativo"]:
+        st.error("As reservas ativas passam do saldo disponível: faltam "
+                 f"{mostra(abs(resumo['saldo_livre']))} para cobrir "
+                 "tudo que já tem destino.")
+    for conta in resumo_saldos_res["fora_lista"]:
+        motivo = conta["motivo"] or CLASSES_CONTA[conta["classe"]]
+        st.caption(
+            "Fora do disponível: "
+            f"{texto_md(conta['banco'])} · "
+            f"{texto_md(conta['rotulo'])}: "
+            f"{mostra(conta['saldo'])} ({texto_md(motivo)}).")
+    if origem == "supabase":
+        st.caption("Guardado no Supabase.")
+    elif origem == "local-fallback":
+        st.warning("A tabela de reservas ainda não existe no banco "
+                   "permanente: elas estão no banco local temporário. "
+                   "Rode o SQL de atualização na seção Dados.")
+    else:
+        st.caption("Guardado no banco local do app. Configure o "
+                   "Supabase (README) para não perder em "
+                   "reinicializações.")
+    bancos_conhecidos = opcoes_bancos_conhecidos(saldos)
+    _aviso_bancos_sem_nome(saldos, chave="reservas")
+    if not reservas:
+        st.info(
+            "Nenhuma reserva ainda. Em segundos: toque em Nova "
+            "reserva, dê o nome do destino, o valor e onde ele está "
+            "guardado. Exemplos do que entra aqui: o aluguel já "
+            "separado numa conta, um valor guardado para pagar "
+            "alguém, a fatura que vence no fim do mês. A partir "
+            "daí, esse dinheiro sai do saldo livre.")
+    for indice_res, reserva in enumerate(reservas):
+        usada = reserva.get("status") == "usada"
+        detalhes = []
+        if reserva.get("banco"):
+            detalhes.append(f"guardado em {reserva['banco']}")
+        if reserva.get("data_prevista"):
+            detalhes.append(
+                "uso previsto em " + date.fromisoformat(
+                    str(reserva["data_prevista"])[:10]
+                ).strftime("%d/%m/%Y"))
+        if usada:
+            detalhes.append("usada")
+        if reserva.get("observacao"):
+            detalhes.append(str(reserva["observacao"]))
+        chave_res_aberta = f"{indice_res}_{reserva['id']}"
+        if _linha_clicavel(
+                reserva["nome"], " · ".join(detalhes),
+                mostra(float(reserva["valor"] or 0)),
+                key=f"reserva_abrir_{indice_res}_{reserva['id']}"):
+            atual_aberta = st.session_state.get("reserva_aberta")
+            st.session_state["reserva_aberta"] = (
+                None if atual_aberta == chave_res_aberta
+                else chave_res_aberta)
+            st.rerun()
+        if st.session_state.get("reserva_aberta") == chave_res_aberta:
+          with st.container(border=True):
+            col_status, col_editar = st.columns(2)
+            if usada:
+                if col_status.button(
+                        "Reativar reserva",
+                        key=f"reativar_reserva_{indice_res}_{reserva['id']}",
+                        width="stretch"):
+                    alterar_status_reserva(reserva["id"], "ativa")
+                    flash("Reserva reativada: voltou a sair do "
+                          "saldo livre.")
+                    st.rerun()
+            else:
+                if col_status.button(
+                        "Marcar como usada",
+                        key=f"usar_reserva_{indice_res}_{reserva['id']}",
+                        width="stretch"):
+                    alterar_status_reserva(reserva["id"], "usada")
+                    flash("Reserva marcada como usada: saiu do "
+                          "cálculo e ficou no histórico.")
+                    st.rerun()
+            chave_editar_res = (
+                f"editar_reserva_aberta_{indice_res}_{reserva['id']}")
+            if col_editar.button(
+                    "Fechar edição"
+                    if st.session_state.get(chave_editar_res)
+                    else "Editar",
+                    key=f"editar_reserva_btn_{indice_res}"
+                        f"_{reserva['id']}", width="stretch"):
+                st.session_state[chave_editar_res] = not bool(
+                    st.session_state.get(chave_editar_res))
+                st.rerun()
+            if st.session_state.get(chave_editar_res):
+                _form_reserva(f"editar_{indice_res}_{reserva['id']}",
+                              reserva, bancos_conhecidos)
+            chave = (f"confirmar_excluir_reserva_{indice_res}_"
+                         f"{reserva['id']}")
+            if st.session_state.get(chave):
+                if (exigir_reautenticacao(
+                            "excluir reserva",
+                            f"{indice_res}_{reserva['id']}")
+                        and st.button(
+                            "Confirmar exclusão "
+                            "da reserva",
+                            key=f"excluir_reserva_{indice_res}_{reserva['id']}",
+                            type="primary", width="stretch")):
+                    excluir_reserva(reserva["id"])
+                    st.session_state.pop(chave, None)
+                    flash("Reserva excluída (lixeira).")
+                    st.rerun()
+            elif st.button("Excluir reserva",
+                           key=f"excluir_reserva_{indice_res}_{reserva['id']}",
+                           width="stretch"):
+                st.session_state[chave] = True
+                st.rerun()
+    if not reservas or _painel_preguicoso(
+            "Nova reserva", "nova_reserva"):
+        _form_reserva("nova", None, bancos_conhecidos)
+    excluidas, _o = listar_reservas(incluir_excluidas=True)
+    excluidas = [r for r in excluidas if r.get("excluido_em")]
+    if excluidas:
+        if _painel_preguicoso(
+                f"Lixeira de reservas ({len(excluidas)})",
+                "lixeira_reservas"):
+            for indice_excl_res, reserva in enumerate(excluidas):
+                col_info, col_acao = st.columns([3, 2])
+                col_info.markdown(f"**{texto_md(reserva['nome'])}**")
+                if col_acao.button(
+                        "Restaurar",
+                        key=f"restaurar_reserva_{indice_excl_res}_{reserva['id']}",
+                        width="stretch"):
+                    restaurar_reserva(reserva["id"])
+                    flash("Reserva restaurada.")
+                    st.rerun()
+
+
+def aba_metas():
+    mostra, _ocultar = _mostra_valor()
+    st.subheader("Metas financeiras")
+    st.caption("Objetivos com alvo, prazo e contribuição mensal. A "
+               "projeção de conclusão é a conta simples: falta ÷ "
+               "contribuição mensal, sem rendimento presumido.")
+    metas, origem = listar_metas()
+    if origem == "local-fallback":
+        st.warning("Metas guardadas localmente por enquanto: a tabela "
+                   "metas ainda não existe no banco permanente. Rode "
+                   "o SQL de atualização na seção Dados.")
+    if not metas:
+        st.info("Nenhuma meta ainda. Crie a primeira abaixo: um nome, "
+                "quanto quer juntar e quanto consegue guardar por mês "
+                "já bastam para ver o progresso e a data estimada.")
+    for indice_meta, meta in enumerate(metas):
+        proj = projecao_meta(meta)
+        _lista_compacta([{
+            "titulo": meta["nome"],
+            "detalhe": (
+                f"{mostra(float(meta['valor_acumulado'] or 0))} "
+                f"de {mostra(float(meta['valor_alvo'] or 0))} · "
+                f"{proj['progresso']:.0%} concluído"),
+            "valor": f"faltam {mostra(proj['falta'])}",
+            "forte": True}])
+        st.progress(proj["progresso"])
+        detalhes = []
+        if proj["conclusao_estimada"]:
+            detalhes.append("conclusão estimada em "
+                            + date.fromisoformat(
+                                proj["conclusao_estimada"]
+                            ).strftime("%d/%m/%Y"))
+        if meta.get("prazo"):
+            detalhes.append("prazo "
+                            + date.fromisoformat(
+                                str(meta["prazo"])[:10]
+                            ).strftime("%d/%m/%Y"))
+        if proj["contribuicao_necessaria"] is not None:
+            detalhes.append("para o prazo: guardar "
+                            f"{mostra(proj['contribuicao_necessaria'])}/mês")
+        if detalhes:
+            st.caption(" · ".join(detalhes))
+        if _painel_preguicoso(
+                f"Editar ou excluir · {meta['nome']}",
+                f"editar_meta_aberta_{indice_meta}"
+                f"_{meta['id']}"):
+            with st.form(f"meta_{indice_meta}_{meta['id']}"):
+                chave_meta = f"meta_{indice_meta}_{meta['id']}"
+                nome = st.text_input("Nome", value=meta["nome"],
+                                     key=f"{chave_meta}_nome")
+                col1, col2 = st.columns(2)
+                alvo = col1.number_input(
+                    "Valor-alvo (R$)", min_value=0.0,
+                    value=float(meta["valor_alvo"] or 0), step=50.0,
+                    key=f"{chave_meta}_alvo")
+                acumulado = col2.number_input(
+                    "Já acumulado (R$)", min_value=0.0,
+                    value=float(meta["valor_acumulado"] or 0), step=50.0,
+                    key=f"{chave_meta}_acumulado")
+                mensal = st.number_input(
+                    "Contribuição mensal (R$)", min_value=0.0,
+                    value=float(meta["contribuicao_mensal"] or 0),
+                    step=50.0, key=f"{chave_meta}_mensal")
+                prazo = st.date_input(
+                    "Prazo (opcional)",
+                    value=(date.fromisoformat(str(meta["prazo"])[:10])
+                           if meta.get("prazo") else None),
+                    key=f"{chave_meta}_prazo")
+                if st.form_submit_button("Salvar meta",
+                                         width="stretch"):
+                    try:
+                        salvar_meta({"nome": nome, "valor_alvo": alvo,
+                                     "valor_acumulado": acumulado,
+                                     "contribuicao_mensal": mensal,
+                                     "prazo": prazo}, meta["id"])
+                        flash("Meta atualizada.")
+                        st.rerun()
+                    except ValueError as erro:
+                        st.error(str(erro))
+            chave_excluir_meta = (
+                f"confirmar_excluir_meta_{indice_meta}_{meta['id']}")
+            if st.session_state.get(chave_excluir_meta):
+                col_conf, col_canc = st.columns(2)
+                if col_conf.button(
+                        "Confirmar exclusão da meta",
+                        key=f"excluir_meta_{indice_meta}_{meta['id']}",
+                        type="primary", width="stretch"):
+                    excluir_meta(meta["id"])
+                    st.session_state.pop(chave_excluir_meta, None)
+                    flash("Meta excluída. Ela fica na lixeira "
+                          "abaixo, se mudar de ideia.")
+                    st.rerun()
+                if col_canc.button(
+                        "Cancelar",
+                        key=f"cancelar_meta_{indice_meta}_{meta['id']}",
+                        width="stretch"):
+                    st.session_state.pop(chave_excluir_meta, None)
+                    st.rerun()
+            elif st.button("Excluir meta",
+                           key=f"excluir_meta_{indice_meta}_{meta['id']}",
+                           width="stretch"):
+                st.session_state[chave_excluir_meta] = True
+                st.rerun()
+    st.markdown("#### Nova meta")
+    with st.form("nova_meta"):
+        nome = st.text_input("Nome da meta",
+                             placeholder="Ex.: reserva de emergência")
+        col1, col2 = st.columns(2)
+        alvo = col1.number_input("Valor-alvo (R$)", min_value=0.0,
+                                 step=100.0)
+        acumulado = col2.number_input("Já acumulado (R$)", min_value=0.0,
+                                      step=50.0)
+        mensal = st.number_input("Contribuição mensal (R$)",
+                                 min_value=0.0, step=50.0)
+        prazo = st.date_input("Prazo (opcional)", value=None)
+        if st.form_submit_button("Criar meta",
+                                 type="primary", width="stretch"):
+            try:
+                salvar_meta({"nome": nome, "valor_alvo": alvo,
+                             "valor_acumulado": acumulado,
+                             "contribuicao_mensal": mensal,
+                             "prazo": prazo})
+                flash("Meta criada.")
+                st.rerun()
+            except ValueError as erro:
+                st.error(str(erro))
+    todas_meta, _om = listar_metas(incluir_excluidas=True)
+    excluidas_meta = [m for m in todas_meta if m.get("excluido_em")]
+    if excluidas_meta:
+        if _painel_preguicoso(
+                f"Lixeira de metas ({len(excluidas_meta)})",
+                "lixeira_metas"):
+            for indice_excl_meta, meta in enumerate(excluidas_meta):
+                col_info, col_acao = st.columns([3, 2])
+                col_info.markdown(f"**{texto_md(meta['nome'])}**")
+                if col_acao.button(
+                        "Restaurar",
+                        key=f"restaurar_meta_{indice_excl_meta}_{meta['id']}",
+                        width="stretch"):
+                    restaurar_meta(meta["id"])
+                    flash("Meta restaurada.")
+                    st.rerun()
+
+
+def secao_planejamento(lancamentos, ano, mes):
+    """Distribuição definida por ele + simulação de cenários."""
+    config = carregar_config()
+    resumo = resumo_mes(lancamentos, ano, mes, config["categorias"])
+    reservas_plan, _o = listar_reservas()
+    disponivel_plan, _rs_plan = saldo_disponivel_bancos()
+    resumo_r = resumo_reservas(reservas_plan, disponivel_plan)
+    _ocultar_plan = bool(st.session_state.get("ocultar_valores"))
+    _mostra_plan = (lambda v: "R$ •••••" if _ocultar_plan
+                    else brl(v))
+    if resumo_r["saldo_livre"] is not None:
+        st.info(
+            f"Planejamento pelo saldo livre: disponível nos bancos "
+            f"{_mostra_plan(resumo_r['saldo_total'])} menos reservas "
+            f"{_mostra_plan(resumo_r['total_reservado'])} = "
+            f"{_mostra_plan(resumo_r['saldo_livre'])} livres. O "
+            "dinheiro reservado já tem destino e não entra nas "
+            "contas abaixo.")
+    elif resumo_r["total_reservado"] > 0:
+        st.info(
+            f"Você tem {_mostra_plan(resumo_r['total_reservado'])} "
+            "em reservas ativas. Sincronize os bancos para "
+            "planejar pelo saldo livre (disponível menos reservas).")
+    if any(_eh_nome_generico_banco(r.get("banco"))
+           for r in reservas_plan):
+        _aviso_bancos_sem_nome(chave="planejamento")
+    _painel_progressao(lancamentos, resumo_r["saldo_livre"],
+                       _mostra_plan, "planejamento", completo=True)
+    _painel_bolsos(lancamentos, ano, mes, _mostra_plan,
+                   "planejamento", com_projecao=True)
+    st.subheader("Distribuição da receita (você define)")
+    st.caption("Sem percentuais impostos: ajuste como quer repartir a "
+               "receita do mês e veja os valores. Fica salvo só nesta "
+               "sessão; os limites por categoria ficam abaixo.")
+    receita_base = resumo["receitas"] or config["liquido_padrao"]
+    col1, col2, col3 = st.columns(3)
+    p_fixas = col1.slider("Fixas e essenciais (%)", 0, 100, 50,
+                          key="dist_fixas")
+    p_var = col2.slider("Variáveis e lazer (%)", 0, 100, 30,
+                        key="dist_var")
+    p_econ = col3.slider("Economia e investimento (%)", 0, 100, 20,
+                         key="dist_econ")
+    total_pct = p_fixas + p_var + p_econ
+    if total_pct != 100:
+        st.caption(f"A soma está em {total_pct}%. Ajuste para 100% "
+                   "para fechar a distribuição.")
+    else:
+        st.caption(
+            f"Sobre {_mostra_plan(receita_base)}: fixas "
+            f"{_mostra_plan(receita_base * p_fixas / 100)} · "
+            f"variáveis {_mostra_plan(receita_base * p_var / 100)} "
+            f"· economia {_mostra_plan(receita_base * p_econ / 100)}.")
+    st.subheader("Simulação de cenário")
+    st.caption("Premissas constantes e visíveis: receita e despesa "
+               "mensais iguais às do mês selecionado, sem rendimento.")
+    corte = st.slider("Cortar despesas em (%)", 0, 50, 10,
+                      key="sim_corte")
+    meses = st.slider("Horizonte (meses)", 1, 60, 12, key="sim_meses")
+    aporte = st.number_input("Aporte extra mensal (R$)", min_value=0.0,
+                             step=50.0, key="sim_aporte")
+    sim = simular_cenario(resumo["receitas"], resumo["despesas"],
+                          corte / 100, meses, aporte)
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Sobra mensal hoje",
+                _mostra_plan(sim["sobra_atual_mensal"]))
+    col2.metric("Sobra no cenário",
+                _mostra_plan(sim["sobra_cenario_mensal"]))
+    col3.metric(f"Acumulado em {meses} meses",
+                _mostra_plan(sim["acumulado_cenario"]))
+    st.caption(
+        f"Ganho de {_mostra_plan(sim['ganho_mensal'])}/mês no "
+        f"cenário; capacidade de investimento de "
+        f"{_mostra_plan(sim['capacidade_investimento'])}/mês se a "
+        "sobra for "
+        "toda investida. Não é promessa: é a conta com essas premissas.")
+
+
+def secao_analise_extra(lancamentos, ano, mes):
+    """Assinaturas, pequenos recorrentes, insights e resumos."""
+    mostra, _ocultar = _mostra_valor()
+    config = carregar_config()
+    reservas_an, _o = listar_reservas()
+    dividas_an, _od_an = listar_dividas()
+    disponivel_an, _rs_an = saldo_disponivel_bancos()
+    insights = insights_financeiros(
+        lancamentos, ano, mes, config["categorias"],
+        reservas=reservas_an, saldo_total_bancos=disponivel_an,
+        dividas=dividas_an)
+    if insights:
+        st.markdown("#### Insights fundamentados nos seus dados")
+        for insight in insights:
+            _cartao_insight(insight)
+    assinaturas = detectar_assinaturas(lancamentos)
+    st.markdown("#### Assinaturas e recorrentes detectados")
+    if not assinaturas:
+        st.info("Nenhum gasto repetido em meses diferentes com valor "
+                "parecido ainda. Conforme os meses sincronizados "
+                "acumulam, assinaturas aparecem aqui.")
+    _lista_compacta([{
+        "titulo": ass["descricao"],
+        "detalhe": f"{ass['categoria']} · {ass['meses']} meses · "
+                   "última em "
+                   + date.fromisoformat(
+                       ass["ultima_data"]).strftime("%d/%m/%Y")
+                   + f" · {mostra(ass['custo_anual'])}/ano",
+        "valor": f"{mostra(ass['valor_medio'])}/mês"}
+        for ass in assinaturas[:15]])
+    pequenos = gastos_pequenos_recorrentes(lancamentos, ano, mes)
+    if pequenos:
+        st.markdown("#### Gastos pequenos que se repetem no mês")
+        for grupo in pequenos[:10]:
+            _linha_barra(
+                f"{grupo['descricao']} ({grupo['quantidade']}x)",
+                grupo["total"],
+                grupo["total"] / max(pequenos[0]["total"], 1))
+    semana = resumo_semanal(lancamentos)
+    st.markdown("#### Resumo dos últimos 7 dias")
+    st.caption(
+        f"De {date.fromisoformat(semana['inicio']).strftime('%d/%m')} a "
+        f"{date.fromisoformat(semana['fim']).strftime('%d/%m/%Y')}: "
+        f"receitas {mostra(semana['receitas'])}, despesas "
+        f"{mostra(semana['despesas'])} em "
+        f"{semana['quantidade_despesas']} lançamento(s)"
+        + (f"; maior categoria {semana['maior_categoria']} "
+           f"({mostra(semana['maior_categoria_valor'])})."
+           if semana["maior_categoria"] else "."))
+    if _painel_preguicoso("Relatório do mês (texto para copiar)",
+                         "relatorio_mes"):
+        texto_relatorio = relatorio_mensal(
+            lancamentos, ano, mes, config["categorias"])
+        if _ocultar:
+            texto_relatorio = re.sub(
+                r"-?R\$ [\d.]+,\d{2}", "R$ •••••", texto_relatorio)
+        st.code(texto_relatorio, language=None)
+
+
+def secao_diagnostico():
+    """Diagnóstico seguro: tabelas que respondem, sem valores."""
+    st.markdown("#### Diagnóstico do banco de dados")
+    st.caption("Mostra quais tabelas respondem à leitura. Nenhum "
+               "valor, saldo ou credencial aparece aqui.")
+    if st.button("Testar tabelas",
+                 key="diagnostico_banco", width="stretch"):
+        for item in diagnostico_banco():
+            rotulo = {"ok": "OK", "ausente": "Ausente",
+                      "erro": "Erro", "local": "Local"}[item["estado"]]
+            st.markdown(f"**{item['tabela']}** — {rotulo}: "
+                        f"{item['detalhe']}")
+    st.caption("Se alguma tabela estiver ausente, execute o SQL de "
+               "atualização abaixo no SQL Editor do Supabase. Ele é "
+               "idempotente: pode rodar mais de uma vez sem apagar "
+               "dados.")
+    if _painel_preguicoso("SQL de atualização do banco (copiar)",
+                         "sql_atualizacao"):
+        st.code(SQL_ATUALIZACAO_SUPABASE, language="sql")
+
+
+SQL_ATUALIZACAO_SUPABASE = """
+-- Instalação completa (idempotente): cria as tabelas-base e
+-- depois aplica colunas, RLS e privilégios. Pode rodar mais de
+-- uma vez, sem apagar dados existentes.
+create table if not exists lancamentos (
+  id bigint generated always as identity primary key,
+  data date not null,
+  tipo text not null,
+  categoria text not null,
+  descricao text not null,
+  valor numeric not null,
+  pagamento text default 'Pix',
+  recorrente int default 0,
+  pago int default 1
+);
+create table if not exists dividas (
+  id bigint generated always as identity primary key,
+  credor text not null,
+  valor_original numeric default 0,
+  valor_atual numeric default 0,
+  data_negativacao date,
+  status text not null default 'negativada',
+  parcelas_total int default 0,
+  parcelas_pagas int default 0,
+  valor_parcela numeric default 0,
+  vencimento date,
+  observacao text default ''
+);
+alter table lancamentos add column if not exists origem_id text unique;
+alter table lancamentos add column if not exists banco text;
+alter table lancamentos add column if not exists conta text;
+alter table lancamentos
+  add column if not exists transferencia_interna int default 0;
+alter table lancamentos
+  add column if not exists transferencia_grupo text;
+alter table lancamentos add column if not exists excluido_em text;
+-- Categoria ajustada pelo dono: reclassificação automática não toca.
+alter table lancamentos
+  add column if not exists categoria_manual int default 0;
+alter table dividas add column if not exists excluido_em text;
+
+create table if not exists configuracao (
+  chave text primary key,
+  valor text not null
+);
+create table if not exists auditoria (
+  id bigint generated always as identity primary key,
+  quando text not null,
+  acao text not null,
+  detalhe text default ''
+);
+create table if not exists reservas (
+  id bigint generated always as identity primary key,
+  nome text not null,
+  valor numeric not null default 0,
+  banco text default '',
+  data_prevista date,
+  observacao text default '',
+  status text not null default 'ativa',
+  excluido_em text
+);
+create table if not exists metas (
+  id bigint generated always as identity primary key,
+  nome text not null,
+  valor_alvo numeric not null default 0,
+  valor_acumulado numeric not null default 0,
+  contribuicao_mensal numeric not null default 0,
+  prazo date,
+  excluido_em text
+);
+
+-- Dívidas automáticas (saldo negativo/fatura; cheque especial
+-- nunca gera). Classificação de contas fica em configuracao
+-- (chave classificacao_contas), sem tabela nova.
+alter table dividas add column if not exists origem text default 'manual';
+alter table dividas add column if not exists origem_chave text;
+alter table dividas add column if not exists banco text default '';
+alter table dividas add column if not exists conta text default '';
+alter table dividas add column if not exists tipo_automatica text default '';
+alter table dividas add column if not exists oculta int default 0;
+alter table dividas add column if not exists atualizado_em date;
+create unique index if not exists idx_dividas_origem_chave
+  on dividas (origem_chave) where origem_chave is not null;
+
+alter table lancamentos enable row level security;
+alter table dividas enable row level security;
+alter table configuracao enable row level security;
+alter table auditoria enable row level security;
+alter table metas enable row level security;
+alter table reservas enable row level security;
+-- Sem políticas para anon/authenticated: ninguém acessa pela API
+-- pública. Só o servidor do app, com a chave secreta, lê e grava.
+-- Nunca desative o RLS nem crie política using (true).
+grant usage on schema public to service_role;
+grant all privileges on table public.lancamentos to service_role;
+grant all privileges on table public.dividas to service_role;
+grant all privileges on table public.configuracao to service_role;
+grant all privileges on table public.auditoria to service_role;
+grant all privileges on table public.metas to service_role;
+grant all privileges on table public.reservas to service_role;
+grant usage, select on all sequences in schema public to service_role;
+""".strip()
+
+
+
+# ---- Leituras com cache de sessão ----
+# As funções originais leem do Supabase/SQLite; os invólucros
+# abaixo servem a leitura em cache (TTL curto) entre cliques e
+# só releem após escrita (invalidação), TTL ou "Atualizar
+# dados". Fora do runtime do Streamlit o cache fica desligado
+# e cada chamada lê de verdade (testes unitários).
+_listar_lancamentos_sem_cache = listar_lancamentos
+_listar_dividas_sem_cache = listar_dividas
+_listar_reservas_sem_cache = listar_reservas
+_listar_metas_sem_cache = listar_metas
+_carregar_config_sem_cache = carregar_config
+_carregar_regras_sem_cache = carregar_regras_categoria
+_carregar_nomes_sem_cache = carregar_nomes_bancos
+_carregar_classificacao_sem_cache = carregar_classificacao_contas
+_carregar_marcacoes_sem_cache = carregar_marcacoes_destinos
+_carregar_saldos_sem_cache = carregar_saldos_bancos
+
+
+def listar_lancamentos(incluir_excluidos=False,
+                       limite=LISTAGEM_MAXIMA):
+    chave = f"lancamentos:{int(bool(incluir_excluidos))}:{limite}"
+    hit = _cache_obter(chave)
+    if hit is not None:
+        return hit[0]
+    if not incluir_excluidos:
+        # A leitura completa (com lixeira) já em cache serve
+        # para a filtrada, sem reler do banco.
+        completo = _cache_obter(f"lancamentos:1:{limite}")
+        if completo is not None:
+            return [l for l in completo[0]
+                    if not l.get("excluido_em")]
+    return _cache_guardar(
+        chave, _listar_lancamentos_sem_cache(incluir_excluidos,
+                                             limite))
+
+
+def listar_dividas(incluir_excluidas=False):
+    chave = f"dividas:{int(bool(incluir_excluidas))}"
+    hit = _cache_obter(chave)
+    if hit is not None:
+        return hit[0]
+    if not incluir_excluidas:
+        completo = _cache_obter("dividas:1")
+        if completo is not None:
+            dados, origem = completo[0]
+            return ([d for d in dados
+                     if not d.get("excluido_em")], origem)
+    return _cache_guardar(
+        chave, _listar_dividas_sem_cache(incluir_excluidas))
+
+
+def listar_reservas(incluir_excluidas=False):
+    chave = f"reservas:{int(bool(incluir_excluidas))}"
+    hit = _cache_obter(chave)
+    if hit is not None:
+        return hit[0]
+    if not incluir_excluidas:
+        completo = _cache_obter("reservas:1")
+        if completo is not None:
+            dados, origem = completo[0]
+            return ([d for d in dados
+                     if not d.get("excluido_em")], origem)
+    return _cache_guardar(
+        chave, _listar_reservas_sem_cache(incluir_excluidas))
+
+
+def listar_metas(incluir_excluidas=False):
+    chave = f"metas:{int(bool(incluir_excluidas))}"
+    hit = _cache_obter(chave)
+    if hit is not None:
+        return hit[0]
+    if not incluir_excluidas:
+        completo = _cache_obter("metas:1")
+        if completo is not None:
+            dados, origem = completo[0]
+            return ([d for d in dados
+                     if not d.get("excluido_em")], origem)
+    return _cache_guardar(
+        chave, _listar_metas_sem_cache(incluir_excluidas))
+
+
+def _carregar_com_cache(chave, original, forcar):
+    if forcar:
+        invalidar_cache_dados()
+        return original(forcar=True)
+    hit = _cache_obter(chave)
+    if hit is not None:
+        return hit[0]
+    return _cache_guardar(chave, original())
+
+
+def carregar_config(forcar=False):
+    return _carregar_com_cache("config_pessoal",
+                               _carregar_config_sem_cache, forcar)
+
+
+def carregar_regras_categoria(forcar=False):
+    return _carregar_com_cache("regras_categoria",
+                               _carregar_regras_sem_cache, forcar)
+
+
+def carregar_nomes_bancos(forcar=False):
+    return _carregar_com_cache("nomes_bancos",
+                               _carregar_nomes_sem_cache, forcar)
+
+
+def carregar_classificacao_contas(forcar=False):
+    return _carregar_com_cache(
+        "classificacao_contas", _carregar_classificacao_sem_cache,
+        forcar)
+
+
+def carregar_marcacoes_destinos(forcar=False):
+    return _carregar_com_cache("marcacoes_destinos",
+                               _carregar_marcacoes_sem_cache, forcar)
+
+
+def carregar_saldos_bancos():
+    hit = _cache_obter("saldos_bancos")
+    if hit is not None:
+        return hit[0]
+    return _cache_guardar("saldos_bancos",
+                          _carregar_saldos_sem_cache())
+
+
+
+# ---- Computações pesadas memoizadas por assinatura ----
+# Análise histórica, pessoas, destinos recorrentes, insights,
+# bolsos e projetado varrem milhares de lançamentos. Com a
+# mesma assinatura de dados e os mesmos parâmetros, o clique
+# seguinte reutiliza o resultado; qualquer escrita sobe a
+# versão dos dados e limpa a memoização.
+_analisar_historico_sem_memo = analisar_historico
+_pessoas_periodo_sem_memo = pessoas_periodo
+_destinos_recorrentes_sem_memo = destinos_recorrentes
+_insights_sem_memo = insights_financeiros
+_resumo_mes_sem_memo = resumo_mes
+_ciclo_bolsos_sem_memo = ciclo_bolsos
+_saldo_projetado_sem_memo = saldo_projetado
+_detectar_recorrencias_sem_memo = detectar_recorrencias
+_detectar_assinaturas_sem_memo = detectar_assinaturas
+_gastos_pequenos_sem_memo = gastos_pequenos_recorrentes
+_resumo_semanal_sem_memo = resumo_semanal
+
+
+def _assinatura_extra(valor):
+    try:
+        texto = json.dumps(valor, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        texto = repr(valor)
+    return hashlib.sha1(texto.encode("utf-8")).hexdigest()[:16]
+
+
+def _assinatura_registros(registros):
+    if not registros:
+        return (0, 0.0)
+    total = 0.0
+    for registro in registros:
+        for campo in ("valor_atual", "valor", "valor_alvo"):
+            if registro.get(campo) is not None:
+                total += float(registro.get(campo) or 0)
+                break
+    return (len(registros), round(total, 2))
+
+
+def analisar_historico(lancamentos, inicio, fim):
+    chave = ("historico", _fingerprint_lancamentos(lancamentos),
+             str(inicio), str(fim))
+    return _memo(chave, lambda: _analisar_historico_sem_memo(
+        lancamentos, inicio, fim), copiar=False)
+
+
+def pessoas_periodo(lancamentos, inicio, fim, busca=""):
+    chave = ("pessoas", _fingerprint_lancamentos(lancamentos),
+             str(inicio), str(fim), busca or "")
+    return _memo(chave, lambda: _pessoas_periodo_sem_memo(
+        lancamentos, inicio, fim, busca))
+
+
+def destinos_recorrentes(lancamentos, inicio, fim, marcacoes=None,
+                         hoje=None, minimo=3):
+    chave = ("destinos", _fingerprint_lancamentos(lancamentos),
+             str(inicio), str(fim),
+             _assinatura_extra(marcacoes or {}),
+             str(hoje or date.today()), minimo)
+    return _memo(chave, lambda: _destinos_recorrentes_sem_memo(
+        lancamentos, inicio, fim, marcacoes, hoje, minimo))
+
+
+def resumo_mes(lancamentos, ano, mes, limites=None):
+    chave = ("resumo_mes", _fingerprint_lancamentos(lancamentos),
+             ano, mes, _assinatura_extra(limites or {}))
+    return _memo(chave, lambda: _resumo_mes_sem_memo(
+        lancamentos, ano, mes, limites))
+
+
+def insights_financeiros(lancamentos, ano, mes, limites=None,
+                         hoje=None, reservas=None,
+                         saldo_total_bancos=None, dividas=None):
+    chave = ("insights", _fingerprint_lancamentos(lancamentos),
+             ano, mes, _assinatura_extra(limites or {}),
+             str(hoje or date.today()),
+             _assinatura_registros(reservas),
+             saldo_total_bancos,
+             _assinatura_registros(dividas))
+    return _memo(chave, lambda: _insights_sem_memo(
+        lancamentos, ano, mes, limites, hoje, reservas,
+        saldo_total_bancos, dividas))
+
+
+def ciclo_bolsos(ano, mes, config=None, lancamentos=None,
+                 reservas=None, dividas=None):
+    chave = ("bolsos", ano, mes,
+             _assinatura_extra(config or carregar_config()),
+             _fingerprint_lancamentos(lancamentos or []),
+             _assinatura_registros(reservas),
+             _assinatura_registros(dividas), versao_dados())
+    return _memo(chave, lambda: _ciclo_bolsos_sem_memo(
+        ano, mes, config, lancamentos, reservas, dividas))
+
+
+def saldo_projetado(saldo_livre, hoje=None, config=None,
+                    lancamentos=None, reservas=None, dividas=None,
+                    horizonte_dias=120):
+    chave = ("projetado", round(float(saldo_livre or 0), 2),
+             str(hoje or date.today()),
+             _assinatura_extra(config or carregar_config()),
+             _fingerprint_lancamentos(lancamentos or []),
+             _assinatura_registros(reservas),
+             _assinatura_registros(dividas), horizonte_dias,
+             versao_dados())
+    return _memo(chave, lambda: _saldo_projetado_sem_memo(
+        saldo_livre, hoje, config, lancamentos, reservas,
+        dividas, horizonte_dias))
+
+
+def progressao_meses(saldo_inicial, hoje=None, meses=12, config=None,
+                     lancamentos=None, reservas=None, dividas=None,
+                     incluir_variavel=True, meses_media=3):
+    chave = ("progressao", round(float(saldo_inicial or 0), 2),
+             str(hoje or date.today()), meses,
+             _assinatura_extra(config or carregar_config()),
+             _fingerprint_lancamentos(lancamentos or []),
+             _assinatura_registros(reservas),
+             _assinatura_registros(dividas),
+             bool(incluir_variavel), int(meses_media or 3),
+             versao_dados())
+    return _memo(chave, lambda: _progressao_meses_sem_memo(
+        saldo_inicial, hoje, meses, config, lancamentos, reservas,
+        dividas, incluir_variavel, meses_media))
+
+
+def assistente_primeira_abertura(lancamentos):
+    """Primeira abertura zerada: guia de configuração inicial.
+
+    Aparece só enquanto não há salário configurado nem
+    lançamentos. Salva na mesma configuração pessoal editável
+    depois em Dados; nenhum valor vem pré-preenchido.
+    """
+    config = carregar_config()
+    if config.get("liquido_padrao") or lancamentos:
+        return
+    if st.session_state.get("assistente_dispensado"):
+        return
+    with st.container(border=True):
+        st.subheader("Bem-vindo ao Minhas Despesas")
+        st.write(
+            "Configure o básico para o aplicativo calcular seus "
+            "bolsos, projeções e saldo projetado. Você pode mudar "
+            "tudo depois em Dados, em Editar configuração pessoal. "
+            "Nenhum dado de exemplo é criado.")
+        with st.form("assistente_inicial"):
+            liquido = st.number_input(
+                "Salário líquido mensal (R$)", min_value=0.0,
+                step=50.0, key="assist_liquido")
+            adiantamento = st.number_input(
+                "Adiantamento mensal, se houver (R$)",
+                min_value=0.0, step=50.0, key="assist_adiant")
+            col1, col2 = st.columns(2)
+            dia_adiant = col1.number_input(
+                "Dia do adiantamento", min_value=1, max_value=28,
+                value=15, step=1, key="assist_dia_adiant")
+            dia_corte = col2.number_input(
+                "Vencimentos até este dia saem do adiantamento",
+                min_value=1, max_value=31, value=20, step=1,
+                key="assist_dia_corte")
+            st.caption(
+                "Contas fixas mensais: adicione as principais "
+                "agora ou depois, em Planejamento. Deixe em "
+                "branco para pular.")
+            fixa_nome = st.text_input(
+                "Conta fixa 1 (nome)", key="assist_fixa1_nome",
+                placeholder="Ex.: aluguel")
+            col3, col4 = st.columns(2)
+            fixa_valor = col3.number_input(
+                "Valor da conta fixa 1 (R$)", min_value=0.0,
+                step=10.0, key="assist_fixa1_valor")
+            fixa_dia = col4.number_input(
+                "Dia de vencimento", min_value=1, max_value=31,
+                value=10, step=1, key="assist_fixa1_dia")
+            salvar = st.form_submit_button(
+                "Salvar e começar", width="stretch")
+        if salvar:
+            nova = json.loads(json.dumps(config))
+            nova["liquido_padrao"] = float(liquido)
+            nova["adiantamento"] = float(adiantamento)
+            nova["dia_adiantamento"] = int(dia_adiant)
+            nova["dia_corte_bolso"] = int(dia_corte)
+            if fixa_nome.strip() and fixa_valor > 0:
+                nova["recorrentes"] = list(
+                    nova.get("recorrentes") or []) + [{
+                        "nome": fixa_nome.strip(),
+                        "categoria": "Moradia",
+                        "valor": float(fixa_valor),
+                        "dia": int(fixa_dia), "tipo": "despesa",
+                        "pagamento": "Pix"}]
+            try:
+                salvar_config(nova)
+            except ValueError:
+                st.error("Confira os valores e tente de novo.")
+                return
+            st.session_state["flash"] = (
+                "Configuração salva. Conecte seus bancos na "
+                "seção Banco ou lance manualmente.")
+            st.rerun()
+        if st.button("Configurar depois", key="assist_dispensar"):
+            st.session_state["assistente_dispensado"] = True
+            st.rerun()
+
+
+def main():
+    st.set_page_config(
+        page_title="Minhas Despesas",
+        page_icon=ICONE_PATH if os.path.exists(ICONE_PATH) else None,
+        layout="centered")
+    st.markdown(css_tema(bool(st.session_state.get("tema_escuro"))),
+                unsafe_allow_html=True)
+    if not exigir_senha():
+        return
+    if not st.session_state.get("_tabelas_locais_prontas"):
+        try:
+            _SUPRIMIR_INVALIDACAO[0] = True
+            criar_tabelas_locais()
+            st.session_state["_tabelas_locais_prontas"] = True
+        except sqlite3.Error:
+            _avisar_dados("O banco local desta sessão não "
+                          "respondeu; recursos locais ficam "
+                          "limitados.")
+        finally:
+            _SUPRIMIR_INVALIDACAO[0] = False
+        semear_pontuais_se_vazio()
+    idade_antes = idade_cache_dados()
+    try:
+        if idade_antes is None:
+            with st.spinner("Carregando seus dados..."):
+                lancamentos = listar_lancamentos()
+        else:
+            lancamentos = listar_lancamentos()
+    except Exception:
+        _avisar_dados("Não foi possível acessar os dados agora; "
+                      "mostrando a estrutura do app para conferir o "
+                      "diagnóstico na seção Dados.")
+        lancamentos = []
+    for aviso in AVISOS_DADOS:
+        st.warning(aviso)
+    # Truncamento de leitura (teto de segurança) já vem declarado
+    # em AVISOS_DADOS pelo paginador, com quantos ficaram de fora.
+    categorias = listar_categorias()
+
+    # Cabeçalho compacto fixo no topo (CSS .st-key-cabecalho_app):
+    # ícone, título e controles rápidos sempre na sua área.
+    with st.container(key="cabecalho_app"):
+        col_icone, col_titulo = st.columns([1, 6])
+        with col_icone:
+            _mostrar_icone(48)
+        with col_titulo:
+            st.title("Minhas Despesas")
+        col_tema, col_ocultar, col_sair = st.columns(3)
+        with col_tema:
+            st.toggle("Tema escuro", key="tema_escuro")
+        with col_ocultar:
+            st.session_state.setdefault("ocultar_valores", False)
+            st.toggle("Ocultar valores", key="ocultar_valores")
+        with col_sair:
+            sair = senha_configurada() and st.button(
+                "Sair", key="logout")
+    if sair:
+        for chave in ("autenticado", "autenticado_em", "ultima_atividade",
+                      "reautenticado_ate"):
+            st.session_state.pop(chave, None)
+        registrar_auditoria("logout", "")
+        st.rerun()
+    if st.session_state.get("flash"):
+        mensagem_flash = st.session_state.pop("flash")
+        st.success(mensagem_flash)
+        st.toast(mensagem_flash)
+    ano, mes = seletor_mes()
+    idade = idade_antes
+    col_atualizar, col_idade = st.columns([1, 2])
+    if col_atualizar.button("Atualizar dados",
+                            key="atualizar_dados",
+                            width="stretch"):
+        with st.spinner("Atualizando dados..."):
+            invalidar_cache_dados()
+        st.rerun()
+    if idade is not None and idade >= 2:
+        col_idade.caption(
+            f"Dados em cache de {int(idade)}s atrás (atualiza "
+            f"sozinho em até {CACHE_TTL_SEGUNDOS}s, na hora após "
+            "qualquer escrita sua, ou no botão Atualizar dados).")
+    busca_global = st.text_input(
+        "Pesquisar lançamentos",
+        key="busca_global", placeholder="Ex.: mercado, pix, aluguel",
+        help="Filtra Visão, Lançamentos, Análise e Planejamento. "
+             "Banco e Dados sempre trabalham com tudo, para a "
+             "exportação e a retenção não saírem filtradas sem "
+             "você perceber.")
+    lancamentos_completos = lancamentos
+    if busca_global.strip():
+        termo = _normalizar_nome(busca_global)
+        filtrados = [l for l in lancamentos
+                     if termo in _normalizar_nome(
+                         f"{l.get('descricao', '')} "
+                         f"{l.get('categoria', '')} "
+                         f"{l.get('banco') or ''}")]
+        col_res, col_limpar = st.columns([3, 1])
+        col_res.caption(
+            f"{len(filtrados)} de {len(lancamentos)} "
+            f"lançamento(s) para “{busca_global.strip()}” nas "
+            "seções de leitura. Banco e Dados ignoram a busca.")
+        if col_limpar.button("Limpar busca", key="limpar_busca"):
+            st.session_state["busca_global"] = ""
+            st.rerun()
+        lancamentos = filtrados
+    assistente_primeira_abertura(lancamentos_completos)
+    # Navegação principal: texto limpo, sem ícone técnico vazando.
+    # Segmented control estilizado em pílulas (CSS), rolagem
+    # horizontal no celular e seção ativa óbvia. Só a seção
+    # escolhida é renderizada.
+    # No mobile, o CSS fixa esta navegação na base da tela
+    # (.st-key-nav_principal), ao alcance do polegar e acima do
+    # home indicator; no desktop ela fica no fluxo, no topo.
+    with st.container(key="nav_principal"):
+        secao = st.segmented_control(
+            "Seções do aplicativo",
+            ["Visão", "Lançamentos", "Análise", "Planejamento",
+             "Metas", "Reservas", "Dívidas", "Banco", "Dados"],
+            default="Visão", key="navegacao_principal",
+            label_visibility="collapsed") or "Visão"
+    if secao == "Visão":
+        aba_visao(lancamentos, ano, mes)
+    elif secao == "Lançamentos":
+        aba_lancamentos(lancamentos, categorias)
+    elif secao == "Análise":
+        aba_analise(lancamentos, ano, mes)
+    elif secao == "Planejamento":
+        secao_planejamento(lancamentos, ano, mes)
+        st.divider()
+        aba_orcamento(lancamentos, categorias, ano, mes)
+    elif secao == "Metas":
+        aba_metas()
+    elif secao == "Reservas":
+        aba_reservas()
+    elif secao == "Dívidas":
+        aba_dividas()
+    elif secao == "Banco":
+        aba_banco(lancamentos_completos)
+    else:
+        aba_dados(lancamentos_completos)
+        st.divider()
+        secao_diagnostico()
+
+
+if __name__ == "__main__":
+    main()

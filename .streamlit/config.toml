@@ -1,0 +1,23 @@
+[theme]
+primaryColor = "#0F766E"
+backgroundColor = "#F7F9F8"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#12211F"
+font = "sans serif"
+
+[server]
+headless = true
+enableXsrfProtection = true
+enableCORS = true
+
+[browser]
+gatherUsageStats = false
+
+[client]
+showErrorDetails = "none"
+toolbarMode = "minimal"
+
+[runner]
+# Sem "magic": o app usa st.* explícito em tudo. Com magic ligado,
+# o Streamlit reprocessa a AST das ~11 mil linhas a cada clique.
+magicEnabled = false

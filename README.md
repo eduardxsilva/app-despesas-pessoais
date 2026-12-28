@@ -1,0 +1,201 @@
+# Minhas Despesas
+
+Aplicativo web de controle financeiro pessoal, mobile-first, feito
+para rodar no Streamlit Community Cloud (gratuito) e ser usado pelo
+celular, como atalho na tela de início. Cada pessoa publica a sua
+própria cópia, com o seu banco de dados e as suas credenciais:
+nenhum dado vem pré-carregado e a primeira abertura é zerada, com um
+assistente de configuração.
+
+> **Aviso importante:** este é um aplicativo de uso pessoal, de um
+> único usuário. Não há isolamento entre usuários. Mantenha o
+> repositório e o aplicativo **privados**, só você como visualizador,
+> e configure a senha do aplicativo. Nunca compartilhe seus secrets.
+
+## O que ele faz
+
+- **Visão**: saldo livre em destaque (disponível nos bancos menos
+  reservas), últimos valores por conta e agregados, dois bolsos
+  (adiantamento e salário), saldo projetado por janela de
+  vencimento, progressão dos próximos 12 meses e destinos
+  recorrentes em destaque para decidir o que economizar.
+- **Lançamentos**: manuais e importados, busca, filtros, cadastro
+  rápido, categorias e limites.
+- **Análise histórica**: período mês/trimestre/ano/tudo/
+  personalizado, evolução, categorias, pessoas de Pix/TED (quanto
+  enviou/recebeu por pessoa), recorrências detectadas e tudo
+  clicável para ver o histórico de cada recorte.
+- **Planejamento**: distribuição da receita definida por você,
+  simulações com premissas visíveis, limites, recorrentes e
+  projeção.
+- **Metas, Reservas e Dívidas**: objetivos com progresso; dinheiro
+  já destinado fora do saldo livre; dívidas manuais e automáticas
+  (saldo negativo e fatura de cartão; cheque especial nunca vira
+  dívida).
+- **Banco**: sincronização somente leitura via Open Finance
+  (Pluggy/MeuPluggy), importar desde a data escolhida, classificação
+  de contas (disponível, não é saldo livre, cheque especial,
+  ignorar) e nome de cada banco.
+- **Dados**: configuração pessoal, backup criptografado com
+  restauração, exportação CSV, lixeira e diagnóstico das tabelas.
+- Tema claro/escuro, ocultar valores, layout calculado para celular
+  (390px) e senha própria com bloqueio progressivo.
+
+## Instalação
+
+Você precisa de três contas gratuitas: GitHub (para o código),
+Supabase (banco de dados permanente) e Streamlit Community Cloud
+(hospedagem). A integração bancária via Pluggy/MeuPluggy é opcional:
+sem ela, o aplicativo funciona com lançamentos manuais e CSV.
+
+### 1. Código no seu GitHub
+
+Faça um fork ou copie este repositório para a sua conta. Mantenha o
+repositório **privado** se preferir; o aplicativo publicado é que
+precisa ficar privado no Streamlit Cloud (passo 4).
+
+### 2. Banco de dados no Supabase
+
+1. Crie uma conta em <https://supabase.com> e um projeto novo
+   (plano gratuito; escolha a região mais perto de você).
+2. No projeto, abra **SQL Editor** e execute todo o conteúdo de
+   [`docs/supabase-schema.sql`](docs/supabase-schema.sql). Ele cria as
+   tabelas, liga o RLS (Row Level Security) sem políticas públicas e
+   concede privilégios só ao papel de servidor. É idempotente: pode
+   rodar de novo sem apagar dados.
+3. Em **Settings → API**, anote a **Project URL** e a chave secreta
+   (`sb_secret_...` ou a legada `service_role`). Nunca use a chave
+   pública (`anon`/`sb_publishable_`) sozinha neste aplicativo e
+   nunca compartilhe a chave secreta.
+
+Opcional, recomendado para menor privilégio: execute
+[`docs/supabase-menor-privilegio.sql`](docs/supabase-menor-privilegio.sql),
+gere um token com `gerar_jwt_supabase.py` e use a chave publicável
+junto do `SUPABASE_JWT`, em vez da chave secreta ampla.
+
+### 3. Bancos via Pluggy/MeuPluggy (opcional)
+
+1. Crie sua conta no Pluggy/MeuPluggy e conecte seus bancos pelo
+   Open Finance, com consentimento somente de leitura.
+2. No painel, em **Acesso via API**, selecione as conexões que o
+   aplicativo pode ler e crie as credenciais de API
+   (`clientId` e `clientSecret`).
+3. Anote o `itemId` de cada conexão selecionada.
+
+O aplicativo nunca movimenta dinheiro: a integração é somente de
+leitura de saldos e transações.
+
+### 4. Publicar no Streamlit Community Cloud
+
+1. Crie uma conta em <https://share.streamlit.io> conectada ao seu
+   GitHub.
+2. **New app**: escolha o seu repositório, branch `main` e arquivo
+   `app.py`.
+3. Em **Advanced settings → Secrets**, cole os secrets abaixo com os
+   seus valores (veja também
+   [`.streamlit/secrets.toml.example`](.streamlit/secrets.toml.example)).
+4. Publique e, nas configurações de compartilhamento do aplicativo,
+   deixe **privado**, só você como visualizador.
+
+### Secrets
+
+| Secret | Obrigatório | Onde obter |
+| --- | --- | --- |
+| `APP_PASSWORD_HASH` | Recomendado | Gere com `python gerar_hash.py` e cole o hash. Alternativa legada: `APP_PASSWORD` em texto, menos segura. |
+| `SUPABASE_URL` | Para dados permanentes | Supabase → Settings → API → Project URL. |
+| `SUPABASE_KEY` | Para dados permanentes | Supabase → Settings → API → chave secreta (ou publicável, se usar `SUPABASE_JWT`). |
+| `SUPABASE_JWT` | Opcional | Gerado por `gerar_jwt_supabase.py` após o SQL de menor privilégio. |
+| `PLUGGY_CLIENT_ID` | Só com bancos | Pluggy → Acesso via API → credenciais. |
+| `PLUGGY_CLIENT_SECRET` | Só com bancos | Pluggy → Acesso via API → credenciais. |
+| `PLUGGY_ITEM_IDS` | Só com bancos | `itemId` de cada conexão, separados por vírgula. `PLUGGY_ITEM_ID` único também é aceito. |
+| `CONFIG_PESSOAL_JSON` | Não | Migração opcional da configuração; o normal é configurar pela tela. |
+
+Sem Supabase, os dados ficam num banco local temporário da sessão e
+se perdem ao reiniciar. Sem senha, a única proteção é o aplicativo
+privado. Configure os dois.
+
+### 5. Atalho no celular
+
+- **iPhone (Safari):** abra o endereço do seu aplicativo →
+  Compartilhar → **Adicionar à Tela de Início** → nomeie
+  "Despesas".
+- **Android (Chrome):** abra o endereço → menu → **Adicionar à tela
+  inicial** (ou Instalar aplicativo, se aparecer).
+
+Na primeira abertura, o assistente pede salário líquido,
+adiantamento, dias dos bolsos e uma conta fixa inicial. Depois,
+conecte os bancos na seção Banco ou lance manualmente.
+
+## Segurança e privacidade
+
+- Repositório e aplicativo privados, visualizador único: não há
+  isolamento entre usuários.
+- Senha própria com hash PBKDF2, bloqueio progressivo, sessão com
+  expiração e reautenticação para exportar/apagar.
+- RLS ligado sem políticas públicas; só o servidor do aplicativo,
+  com a chave secreta ou papel restrito, lê e grava.
+- Secrets só no Streamlit Cloud, nunca no código, em prints ou em
+  mensagens. Se algo vazar, rotacione a chave no Supabase/Pluggy e
+  troque a senha.
+- Backup criptografado (AES-256-GCM) na seção Dados; guarde o arquivo
+  e a senha do backup em lugares separados.
+- Detalhes em [`docs/seguranca.md`](docs/seguranca.md) e
+  [`docs/plano-de-incidente.md`](docs/plano-de-incidente.md).
+
+## Limitações honestas
+
+- Um único usuário por instalação; sem contas, convites ou papéis.
+- O histórico bancário depende do que cada banco entrega pelo Open
+  Finance; dados novos podem levar até 24h e o consentimento pode
+  expirar, exigindo reconexão.
+- Nome da instituição pode vir como nome do agregador; o aplicativo
+  tenta resolver pelo código do banco e permite renomear cada
+  conexão uma vez.
+- Fatura e limite de cartão dependem do que a API entrega; limite
+  nunca é tratado como saldo, e banco que não entrega fatura é
+  declarado na tela.
+- Projeções são contas simples com premissas visíveis, sem
+  rendimento presumido e sem promessa de resultado.
+- Planos gratuitos têm limites (um aplicativo privado no Streamlit
+  Cloud, pausa por inatividade no Supabase gratuito).
+
+## Solução de problemas
+
+- **Erro 403 ao ler o Supabase:** as tabelas nasceram pelo SQL Editor
+  e o papel de servidor ficou sem privilégio. Rode
+  `docs/supabase-schema.sql` de novo; ele inclui os `grant` para
+  `service_role`. Não desative o RLS nem crie política pública.
+- **Só aparecem 1000 lançamentos:** é o limite padrão de linhas por
+  resposta do PostgREST. O aplicativo pagina a leitura até o fim;
+  se a contagem parar em número redondo, atualize o código e
+  recarregue. Teto de segurança atingido é declarado na tela.
+- **Banco aparece com nome do agregador:** renomeie a conexão em
+  Banco → "Nome deste banco" uma vez; vale em todas as telas.
+- **Fatura versus limite:** valor redondo alto em conta de cartão
+  costuma ser limite, não saldo. Cartão nunca entra no disponível;
+  fatura em aberto aparece em Dívidas. Se algo estiver classificado
+  errado, ajuste em Banco → "Esta conta é".
+- **Senha recusada ou esquecida:** gere um novo hash com
+  `gerar_hash.py`, atualize `APP_PASSWORD_HASH` nos secrets e
+  reinicie o aplicativo. Não há recuperação por e-mail.
+- **Aplicativo lento ao clicar:** a primeira leitura após acordar é a
+  mais lenta; depois os dados ficam em cache de sessão com idade
+  declarada e botão "Atualizar dados".
+
+## Desenvolvimento
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+Testes (dados fictícios, sem rede):
+
+```bash
+for t in testes/test_*.py; do python "$t" || break; done
+```
+
+## Licença
+
+MIT. Veja [`LICENSE`](LICENSE).
