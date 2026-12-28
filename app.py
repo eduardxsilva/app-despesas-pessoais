@@ -190,8 +190,19 @@ def validar_lancamento(data_iso, tipo, categoria, descricao, valor,
 
 
 def _valor_opcional(valor, teto=VALOR_MAXIMO):
-    """Valor monetário opcional: 0 = desconhecido. Rejeita NaN/infinito."""
-    valor = float(valor or 0)
+    """Valor monetário opcional: 0 = desconhecido. Rejeita NaN/infinito.
+
+    Aceita também texto já salvo em formato brasileiro
+    ("3.547,47", "R$ 1.600,00"), para configuração antiga não
+    virar zero silencioso na leitura.
+    """
+    if isinstance(valor, str):
+        texto = valor.strip().replace("R$", "").strip()
+        if "," in texto:
+            texto = texto.replace(".", "").replace(",", ".")
+        valor = float(texto or 0)
+    else:
+        valor = float(valor or 0)
     if not math.isfinite(valor) or valor < 0 or valor > teto:
         raise ValueError("valor inválido")
     return round(valor, 2)
@@ -813,20 +824,41 @@ def validar_config(bruta):
         raise ValueError("configuração inválida")
     config = json.loads(json.dumps(CONFIG_PADRAO))
 
-    def _numero(chave):
-        valor = bruta.get(chave, 0)
-        if isinstance(valor, bool):
-            raise ValueError(chave)
-        return _valor_opcional(valor)
+    def _numero(chave, aliases=()):
+        # Chave canônica primeiro; aliases de versões/formulários
+        # antigos são aceitos na leitura e regravados no nome
+        # canônico ao salvar, sem perder o que já estava salvo.
+        for nome in (chave,) + tuple(aliases):
+            if nome in bruta and bruta.get(nome) not in (None, ""):
+                valor = bruta.get(nome)
+                if isinstance(valor, bool):
+                    raise ValueError(chave)
+                return _valor_opcional(valor)
+        return 0.0
 
-    for chave in ("liquido_padrao", "vr_mensal", "adiantamento",
-                  "tesouro_mensal"):
-        config[chave] = _numero(chave)
+    config["liquido_padrao"] = _numero(
+        "liquido_padrao",
+        ("salario_liquido", "salario", "liquido",
+         "salario_mensal", "salario_liquido_mensal"))
+    config["vr_mensal"] = _numero("vr_mensal", ("vr", "vale_refeicao"))
+    config["adiantamento"] = _numero(
+        "adiantamento",
+        ("valor_adiantamento", "adiantamento_valor",
+         "adiantamento_salarial"))
+    config["tesouro_mensal"] = _numero(
+        "tesouro_mensal", ("investimento_mensal",))
+    _aliases_dia = {
+        "dia_adiantamento": ("dia_do_adiantamento",),
+        "dia_corte_bolso": ("dia_corte", "corte_bolso"),
+        "dia_limite_desconto_adiantamento": ("dia_limite_desconto",),
+    }
     for chave, padrao, minimo, maximo in (
             ("dia_adiantamento", 15, 1, 28),
             ("dia_corte_bolso", 20, 1, 31),
             ("dia_limite_desconto_adiantamento", 16, 1, 31)):
-        bruto_dia = bruta.get(chave, padrao)
+        bruto_dia = next(
+            (bruta[nome] for nome in (chave,) + _aliases_dia[chave]
+             if bruta.get(nome) not in (None, "")), padrao)
         if isinstance(bruto_dia, bool):
             raise ValueError(chave)
         try:
@@ -859,13 +891,26 @@ def validar_config(bruta):
             "inicio_desconto": datas["inicio_desconto"].isoformat(),
             "descricao": _texto_seguro(
                 excecao.get("descricao"), 80)})
-    especial = bruta.get("liquido_especial") or {}
+    especial = next(
+        (bruta[nome] for nome in (
+            "liquido_especial", "meses_especiais",
+            "salario_especial", "liquidos_especiais",
+            "meses_liquido_especial")
+         if isinstance(bruta.get(nome), dict)), {})
     if not isinstance(especial, dict) or len(especial) > 60:
         raise ValueError("liquido_especial")
     for mes, valor in especial.items():
-        if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", str(mes)):
-            raise ValueError("liquido_especial")
-        config["liquido_especial"][str(mes)] = _valor_opcional(valor)
+        texto_mes = str(mes).strip()
+        achado = re.fullmatch(r"(\d{4})[-/](0[1-9]|1[0-2])", texto_mes)
+        if not achado:
+            achado_inv = re.fullmatch(
+                r"(0[1-9]|1[0-2])[-/](\d{4})", texto_mes)
+            if not achado_inv:
+                raise ValueError("liquido_especial")
+            texto_mes = f"{achado_inv.group(2)}-{achado_inv.group(1)}"
+        else:
+            texto_mes = f"{achado.group(1)}-{achado.group(2)}"
+        config["liquido_especial"][texto_mes] = _valor_opcional(valor)
     inicio = bruta.get("tesouro_inicio")
     if inicio:
         if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", str(inicio)):
@@ -4332,7 +4377,8 @@ def detectar_recorrencias(lancamentos, inicio, fim, minimo=3):
         lancamentos, inicio, fim, minimo))
 
 
-def analisar_historico(lancamentos, inicio, fim):
+def analisar_historico(lancamentos, inicio, fim, config=None,
+                       hoje=None):
     """Totais do período, evolução mês a mês, categorias, maiores
     gastos e comparação com o período anterior de mesmo tamanho."""
     do_periodo = no_periodo(lancamentos, inicio, fim)
@@ -4343,6 +4389,13 @@ def analisar_historico(lancamentos, inicio, fim):
     anterior = _totais(no_periodo(lancamentos, anterior_inicio,
                                   anterior_fim))
     # Evolução: todos os meses do período (teto de 60 para gráfico).
+    # Mês futuro (e o que ainda falta entrar no mês atual) recebe
+    # o salário projetado da configuração, descontando receita
+    # futura já lançada para não contar duas vezes. Sem líquido
+    # configurado, entradas_projetadas fica 0 e a tela marca
+    # "entradas não configuradas" em vez de R$ 0,00 como verdade.
+    hoje = hoje or date.today()
+    config = config if config is not None else carregar_config()
     evolucao = []
     ano_i, mes_i = inicio.year, inicio.month
     while (ano_i, mes_i) <= (fim.year, fim.month) \
@@ -4351,11 +4404,39 @@ def analisar_historico(lancamentos, inicio, fim):
         do_mes = [l for l in do_periodo
                   if str(l["data"])[:7] == prefixo]
         t = _totais(do_mes)
+        status_mes = status_entradas_config(config, ano_i, mes_i)
+        projetadas = 0.0
+        if (ano_i, mes_i) > (hoje.year, hoje.month):
+            projetadas = max(
+                0.0, round(status_mes["liquido"]
+                           - t["entradas"], 2))
+        elif (ano_i, mes_i) == (hoje.year, hoje.month):
+            dia_adiant = min(
+                max(int(config.get("dia_adiantamento") or 15), 1),
+                calendar.monthrange(ano_i, mes_i)[1])
+            futuras = []
+            if date(ano_i, mes_i, dia_adiant) > hoje:
+                futuras.append(status_mes["adiantamento"])
+            if ultimo_dia_util(ano_i, mes_i) > hoje:
+                futuras.append(max(status_mes["salario"], 0.0))
+            ja_lancadas = sum(
+                float(l["valor"]) for l in do_mes
+                if l["tipo"] == "receita"
+                and (_data_lanc(l) or hoje) > hoje)
+            projetadas = max(
+                0.0, round(sum(futuras) - ja_lancadas, 2))
+        entradas_total = round(t["entradas"] + projetadas, 2)
         evolucao.append({
             "ano": ano_i, "mes": mes_i,
             "rotulo": f"{MESES_PT[mes_i-1][:3]}/{str(ano_i)[2:]}",
-            "entradas": t["entradas"], "saidas": t["saidas"],
-            "saldo": t["saldo"]})
+            "entradas": entradas_total,
+            "entradas_reais": t["entradas"],
+            "entradas_projetadas": round(projetadas, 2),
+            "entradas_configuradas":
+                status_mes["entradas_configuradas"],
+            "futuro": (ano_i, mes_i) >= (hoje.year, hoje.month),
+            "saidas": t["saidas"],
+            "saldo": round(entradas_total - t["saidas"], 2)})
         mes_i += 1
         if mes_i == 13:
             ano_i, mes_i = ano_i + 1, 1
@@ -4994,6 +5075,30 @@ def _liquido_config(config, ano, mes):
     return float(config.get("liquido_padrao") or 0)
 
 
+def status_entradas_config(config, ano=None, mes=None):
+    """Entradas configuradas? Sem confundir zero com verdade.
+
+    completo: líquido e adiantamento preenchidos e coerentes.
+    parcial: só um dos dois (dá para projetar a entrada que
+    existe, mas a divisão nos bolsos fica incompleta).
+    """
+    hoje = date.today()
+    ano = ano or hoje.year
+    mes = mes or hoje.month
+    liquido = round(_liquido_config(config or {}, ano, mes), 2)
+    adiantamento = round(
+        float((config or {}).get("adiantamento") or 0), 2)
+    completo = liquido > 0 and 0 < adiantamento <= liquido
+    return {
+        "liquido": liquido, "adiantamento": adiantamento,
+        "salario": round(liquido - adiantamento, 2),
+        "configurado": completo, "completo": completo,
+        "entradas_configuradas": liquido > 0 or adiantamento > 0,
+        "parcial": (liquido > 0) != (adiantamento > 0)
+                   or adiantamento > liquido > 0,
+    }
+
+
 def ciclo_bolsos(ano, mes, config=None, lancamentos=None,
                  reservas=None, dividas=None):
     """Um ciclo mensal nos dois bolsos (função pura, testável).
@@ -5018,7 +5123,8 @@ def ciclo_bolsos(ano, mes, config=None, lancamentos=None,
     liquido = round(_liquido_config(config, ano, mes), 2)
     adiantamento = round(float(config.get("adiantamento") or 0), 2)
     salario = round(liquido - adiantamento, 2)
-    configurado = liquido > 0 and adiantamento > 0
+    status_entradas = status_entradas_config(config, ano, mes)
+    configurado = status_entradas["completo"]
 
     def data_do_dia(dia):
         return date(ano, mes, min(max(int(dia), 1), ultimo_dia))
@@ -5187,6 +5293,9 @@ def ciclo_bolsos(ano, mes, config=None, lancamentos=None,
         and agregado["entra"] == liquido)
     return {
         "ano": ano, "mes": mes, "configurado": configurado,
+        "entradas_configuradas":
+            status_entradas["entradas_configuradas"],
+        "config_parcial": status_entradas["parcial"],
         "liquido": liquido, "adiantamento": adiantamento,
         "salario": salario, "dia_adiantamento": dia_adiant,
         "dia_corte": corte, "bolsos": bolsos,
@@ -5355,6 +5464,11 @@ def _progressao_meses_sem_memo(saldo_inicial, hoje=None, meses=12,
             "incluir_variavel": bool(incluir_variavel),
             "configurado": bool(linhas and linhas[0]["ciclo"]
                                 ["configurado"]),
+            "entradas_configuradas": bool(
+                linhas and linhas[0]["ciclo"]
+                ["entradas_configuradas"]),
+            "config_parcial": bool(
+                linhas and linhas[0]["ciclo"]["config_parcial"]),
             "saldo_final": linhas[-1]["saldo"] if linhas else saldo,
             "algum_negativo": any(l["negativo"] for l in linhas)}
 
@@ -6662,6 +6776,54 @@ def _ir_para_aba_banco():
     st.session_state["navegacao_principal"] = "Banco"
 
 
+def _ir_para_config_entradas():
+    """Callback: Dados, já com o editor de configuração aberto."""
+    st.session_state["navegacao_principal"] = "Dados"
+    st.session_state["editar_config"] = True
+
+
+def _aviso_entradas_config(config, prefixo, contexto=""):
+    """Aviso acionável quando salário/adiantamento faltam.
+
+    Retorna True se está completo. Sem configuração, a tela
+    nunca apresenta entrada zero como se fosse verdade.
+    """
+    status = status_entradas_config(config)
+    if status["completo"]:
+        return True
+    if not status["entradas_configuradas"]:
+        texto = (
+            "Entradas não configuradas: informe o salário "
+            "líquido mensal e o adiantamento para "
+            + (contexto or "a progressão e os bolsos")
+            + " mostrarem as entradas do salário. Sem isso, "
+              "nenhuma entrada é inventada e o zero não é "
+              "apresentado como verdade.")
+    elif status["liquido"] <= 0:
+        texto = (
+            "Configuração de entradas incompleta: falta o "
+            "salário líquido mensal. Só o adiantamento está "
+            "preenchido, então o salário do último dia útil "
+            "ainda não entra na conta.")
+    elif status["adiantamento"] <= 0:
+        texto = (
+            "Configuração de entradas incompleta: falta o "
+            "adiantamento. O salário líquido já entra na "
+            "conta, mas a divisão nos dois bolsos precisa do "
+            "valor e do dia do adiantamento.")
+    else:
+        texto = (
+            "Configuração de entradas incoerente: o "
+            "adiantamento está maior que o salário líquido. "
+            "Confira os dois valores.")
+    st.warning(texto)
+    st.button(
+        "Configurar salário e adiantamento",
+        key=f"config_entradas_{prefixo}", width="stretch",
+        on_click=_ir_para_config_entradas)
+    return False
+
+
 def _aviso_bancos_sem_nome(saldos=None, chave="geral"):
     """Aviso + caminho direto para nomear banco ainda genérico.
 
@@ -7069,16 +7231,18 @@ def _painel_bolsos(lancamentos, ano, mes, mostra, prefixo,
     ciclo_base = ciclo_bolsos(ano, mes, config=config,
                               lancamentos=lancamentos,
                               reservas=reservas, dividas=dividas)
-    if not ciclo_base["configurado"]:
-        st.info(
-            "Configure o salário líquido e o adiantamento na "
-            "seção Dados, em “Editar configuração pessoal”, para "
-            "ver os dois bolsos. A regra: o adiantamento cobre "
-            f"vencimentos até o dia {ciclo_base['dia_corte']}; o "
-            "salário, que entra no último dia útil, cobre os "
-            "vencimentos depois disso. Sem esses valores, nenhum "
-            "número é inventado aqui.")
+    if not ciclo_base["entradas_configuradas"]:
+        _aviso_entradas_config(config, f"bolsos_{prefixo}",
+                               "os dois bolsos")
+        st.caption(
+            "A regra: o adiantamento cobre vencimentos até o "
+            f"dia {ciclo_base['dia_corte']}; o salário, que "
+            "entra no último dia útil, cobre os vencimentos "
+            "depois disso.")
         return ciclo_base
+    if not ciclo_base["configurado"]:
+        _aviso_entradas_config(config, f"bolsos_{prefixo}",
+                               "os dois bolsos")
     st.caption(
         f"Regra dos bolsos: adiantamento de "
         f"{mostra(ciclo_base['adiantamento'])} no dia "
@@ -7385,6 +7549,8 @@ def _painel_progressao(lancamentos, saldo_livre, mostra, prefixo,
     dividas, _od = listar_dividas()
     ocultar = bool(st.session_state.get("ocultar_valores"))
     st.markdown("### Progressão dos próximos meses")
+    _aviso_entradas_config(config, f"progressao_{prefixo}",
+                           "a progressão")
     if saldo_livre is None:
         st.info("Sincronize os bancos para ver a progressão a "
                 "partir do seu saldo livre atual.")
@@ -7408,10 +7574,6 @@ def _painel_progressao(lancamentos, saldo_livre, mostra, prefixo,
         dividas=dividas, incluir_variavel=False,
         meses_media=meses_media)
     var = dados["variavel"]
-    if not dados["configurado"]:
-        st.warning("Configure líquido e adiantamento em Dados, "
-                   "Editar configuração pessoal, para a progressão "
-                   "usar suas entradas reais.")
     st.caption(
         f"Partindo do saldo livre atual de {mostra(saldo_livre)}. "
         "Entradas: só o líquido configurado, adiantamento no dia "
@@ -7427,17 +7589,27 @@ def _painel_progressao(lancamentos, saldo_livre, mostra, prefixo,
         "das categorias fixas e dos recorrentes."
         + ("" if incluir else " Desligado neste cenário."))
     col_com, col_sem = st.columns(2)
-    col_com.metric("Saldo em 12 meses, com variável",
-                   mostra(dados["saldo_final"]))
-    col_sem.metric("Saldo em 12 meses, sem variável",
-                   mostra(sem_var["saldo_final"]))
-    if dados["algum_negativo"]:
+    if dados["entradas_configuradas"]:
+        col_com.metric("Saldo em 12 meses, com variável",
+                       mostra(dados["saldo_final"]))
+        col_sem.metric("Saldo em 12 meses, sem variável",
+                       mostra(sem_var["saldo_final"]))
+    else:
+        col_com.metric("Saldo em 12 meses, com variável",
+                       "não configurado")
+        col_sem.metric("Saldo em 12 meses, sem variável",
+                       "não configurado")
+    if dados["algum_negativo"] and dados["entradas_configuradas"]:
         primeiro = next(l for l in dados["meses"] if l["negativo"])
         st.error(
             f"O saldo fica negativo em {primeiro['rotulo']}: "
             f"{mostra(primeiro['saldo'])}. Veja o detalhe do mês "
             "para saber o que pesa.")
-    if ocultar:
+    if not dados["entradas_configuradas"]:
+        st.caption("Gráfico omitido enquanto as entradas não "
+                   "estiverem configuradas: ele mostraria só "
+                   "saídas, como se salário não existisse.")
+    elif ocultar:
         st.caption("Gráfico oculto junto com os valores.")
     else:
         grafico = pd.DataFrame(
@@ -7449,7 +7621,9 @@ def _painel_progressao(lancamentos, saldo_livre, mostra, prefixo,
     limite = 12 if completo else 4
     for indice, linha in enumerate(dados["meses"][:limite]):
         detalhe = (
-            f"entra {mostra(linha['entra_considerado'])}"
+            ("entradas não configuradas"
+             if not dados["entradas_configuradas"] else
+             f"entra {mostra(linha['entra_considerado'])}")
             + (" (ainda a entrar)" if linha["atual"] else
                f" (adiantamento {mostra(linha['adiantamento'])} + "
                f"salário {mostra(linha['salario'])})")
@@ -7483,6 +7657,11 @@ def _detalhe_mes_progressao(linha, mostra, incluir_variavel):
     with st.container(border=True):
         st.markdown(f"#### {linha['rotulo'].capitalize()}")
         ciclo = linha["ciclo"]
+        if not ciclo["entradas_configuradas"]:
+            st.warning(
+                "Entradas não configuradas neste mês: configure "
+                "salário líquido e adiantamento em Dados para "
+                "ver as entradas do salário aqui.")
         for chave in ("adiantamento", "salario"):
             bolso = ciclo["bolsos"][chave]
             entrada = date.fromisoformat(
@@ -9483,6 +9662,20 @@ def aba_analise(lancamentos, ano, mes):
                 "Toque em qualquer item para ver o histórico dele.")
 
         st.markdown("#### Evolução mês a mês (toque num mês)")
+        if any(item["futuro"]
+               and not item["entradas_configuradas"]
+               for item in historico["evolucao"]):
+            _aviso_entradas_config(
+                carregar_config(), "analise_evolucao",
+                "a evolução dos meses futuros")
+        elif any(item["entradas_projetadas"]
+                 for item in historico["evolucao"]):
+            st.caption(
+                "Meses futuros incluem o salário projetado da "
+                "configuração (adiantamento no dia configurado "
+                "e salário no último dia útil), descontando "
+                "receita futura já lançada para não contar "
+                "duas vezes.")
         if len(historico["evolucao"]) > 1 and _ocultar:
             st.caption("Gráfico oculto enquanto os valores "
                        "estiverem ocultos.")
@@ -9502,9 +9695,17 @@ def aba_analise(lancamentos, ano, mes):
                 st.rerun()
             evolucao_visivel = evolucao_visivel[-12:]
         for indice_mes, item in enumerate(evolucao_visivel):
+            entradas_txt = (
+                "entradas não configuradas"
+                if item["futuro"]
+                and not item["entradas_configuradas"] else
+                f"entradas {mostra(item['entradas'])}"
+                + (f" (salário projetado "
+                   f"{mostra(item['entradas_projetadas'])})"
+                   if item["entradas_projetadas"] else ""))
             if _linha_clicavel(
                     item["rotulo"],
-                    f"entradas {mostra(item['entradas'])} · "
+                    f"{entradas_txt} · "
                     f"saídas {mostra(item['saidas'])}",
                     mostra(item["saldo"]),
                     key=f"drill_mes_{indice_mes}_{item['ano']}_{item['mes']}",
@@ -11698,11 +11899,14 @@ def _assinatura_registros(registros):
     return (len(registros), round(total, 2))
 
 
-def analisar_historico(lancamentos, inicio, fim):
+def analisar_historico(lancamentos, inicio, fim, config=None,
+                       hoje=None):
     chave = ("historico", _fingerprint_lancamentos(lancamentos),
-             str(inicio), str(fim))
+             str(inicio), str(fim),
+             _assinatura_extra(config or carregar_config()),
+             str(hoje or date.today()), versao_dados())
     return _memo(chave, lambda: _analisar_historico_sem_memo(
-        lancamentos, inicio, fim), copiar=False)
+        lancamentos, inicio, fim, config, hoje), copiar=False)
 
 
 def pessoas_periodo(lancamentos, inicio, fim, busca=""):
