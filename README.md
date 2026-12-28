@@ -15,19 +15,25 @@ assistente de configuração.
 ## O que ele faz
 
 - **Visão**: saldo livre em destaque (disponível nos bancos menos
-  reservas), últimos valores por conta e agregados, dois bolsos
-  (adiantamento e salário), saldo projetado por janela de
-  vencimento, progressão dos próximos 12 meses e destinos
+  reservas), últimos valores por conta e agregados (só aqui),
+  saldo projetado por janela de vencimento e destinos
   recorrentes em destaque para decidir o que economizar.
 - **Lançamentos**: manuais e importados, busca, filtros, cadastro
-  rápido, categorias e limites.
+  rápido, categorias e limites. Todo registro é editável por
+  completo (nome, valor, data, categoria, tipo, pago/pendente,
+  banco/conta e observação); em lançamento importado, a edição
+  vira ajuste manual que a ressincronização não sobrescreve, com
+  opção de restaurar o original do banco.
 - **Análise histórica**: período mês/trimestre/ano/tudo/
   personalizado, evolução, categorias, pessoas de Pix/TED (quanto
   enviou/recebeu por pessoa), recorrências detectadas e tudo
   clicável para ver o histórico de cada recorte.
-- **Planejamento**: distribuição da receita definida por você,
-  simulações com premissas visíveis, limites, recorrentes e
-  projeção.
+- **Planejamento**: projeções de gastos por mês (12 meses) no
+  topo, balanço do período, detalhe clicável de cada mês com
+  balanços quinzenais dos dois bolsos (adiantamento e salário),
+  distribuição da receita, simulações, limites e recorrentes
+  editáveis. Valor reservado fica fora da projeção: já foi
+  pago/separado.
 - **Metas, Reservas e Dívidas**: objetivos com progresso; dinheiro
   já destinado fora do saldo livre; dívidas manuais e automáticas
   (saldo negativo e fatura de cartão; cheque especial nunca vira
@@ -39,7 +45,10 @@ assistente de configuração.
 - **Dados**: configuração pessoal, backup criptografado com
   restauração, exportação CSV, lixeira e diagnóstico das tabelas.
 - Tema claro/escuro, ocultar valores, layout calculado para celular
-  (390px) e senha própria com bloqueio progressivo.
+  (390px), datas em dd/mm/aaaa e senha própria com bloqueio
+  progressivo. Cada aba é uma tela dedicada: controles de período
+  e pesquisa ficam na Visão (e o seletor de mês, dentro das abas
+  que usam período).
 
 ## Instalação
 
@@ -177,7 +186,12 @@ conecte os bancos na seção Banco ou lance manualmente.
   errado, ajuste em Banco → "Esta conta é".
 - **Senha recusada ou esquecida:** gere um novo hash com
   `gerar_hash.py`, atualize `APP_PASSWORD_HASH` nos secrets e
-  reinicie o aplicativo. Não há recuperação por e-mail.
+  reinicie o aplicativo. Não há recuperação por e-mail. Se você
+  ainda usa `APP_PASSWORD` em texto claro, a seção Dados →
+  "Segurança desta instalação" gera a linha
+  `APP_PASSWORD_HASH = "..."` da senha atual (atrás de
+  reautenticação, sem mostrar a senha) para colar nos secrets;
+  depois apague a linha antiga.
 - **Aplicativo lento ao clicar:** a primeira leitura após acordar é a
   mais lenta; depois os dados ficam em cache de sessão com idade
   declarada e botão "Atualizar dados".

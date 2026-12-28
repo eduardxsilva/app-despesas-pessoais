@@ -148,6 +148,7 @@ def textos(at):
     partes += [c.value for c in at.caption]
     partes += [f"{m.label} {m.value}" for m in at.metric]
     partes += [e.value for e in at.error]
+    partes += [b.label for b in at.button]
     return "\n".join(str(p) for p in partes)
 
 
@@ -156,7 +157,7 @@ for escuro in (False, True):
     at = abrir("Planejamento", escuro)
     texto = textos(at)
     ok(f"progressão no Planejamento ({tema})",
-       "Progressão dos próximos meses" in texto
+       "Projeções de gastos por mês" in texto
        and "mês atual" in texto
        and "Saldo em 12 meses, com variável" in texto
        and "Saldo em 12 meses, sem variável" in texto)
@@ -170,12 +171,13 @@ for escuro in (False, True):
     texto = textos(at)
     ok(f"clique abre detalhe do mês ({tema})",
        not at.exception and "Bolso Adiantamento" in texto
-       and "Comprometido por tipo" in texto
+       and "comprometido por tipo" in texto
        and "Saldo projetado acumulado" in texto)
     at = abrir("Visão", escuro)
     texto = textos(at)
     ok(f"progressão resumida na Visão ({tema})",
-       "Progressão dos próximos meses" in texto)
+       "Abrir o Planejamento" in texto
+       and "Projeções de gastos por mês" not in texto)
 
 at = abrir("Planejamento", ocultar=True)
 import re  # noqa: E402

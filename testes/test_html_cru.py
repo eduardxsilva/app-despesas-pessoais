@@ -160,7 +160,7 @@ for escuro in (False, True):
 # agregado dos bolsos: valores formatados e explicação do período
 at = AppTest.from_file(os.path.join(copia, "app.py"),
                        default_timeout=60)
-at.session_state["navegacao_principal"] = "Visão"
+at.session_state["navegacao_principal"] = "Planejamento"
 at.run()
 texto = "\n".join(markdowns(at)
                   + [str(c.value) for c in at.caption if c.value])

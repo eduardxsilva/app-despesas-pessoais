@@ -10,7 +10,7 @@ import re
 import shutil
 import sys
 import tempfile
-from datetime import date
+from datetime import date, datetime
 
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOTAL = 0
@@ -115,29 +115,33 @@ ok("entra: adiantamento dia 15 e salário líquido menos ele",
    and sal["entra"] == 1800
    and sal["data_entrada"] == "2027-01-29")
 ok("compromisso pago conta uma vez só, no já saiu",
-   adi["comprometido"] == 850 and adi["saiu"] == 500
+   adi["comprometido"] == 50 and adi["saiu"] == 500
    and [c["nome"] for c in adi["itens_ja_saiu"]] == ["Conta A"])
-ok("reserva até o corte e dívida depois do corte",
-   any(c["origem"] == "Reserva"
-       for c in adi["itens_comprometidos"])
+ok("reservado fora do cálculo, dívida depois do corte",
+   not any(c["origem"] == "Reserva"
+           for b in ciclo["bolsos"].values()
+           for c in b["itens_comprometidos"])
+   and ciclo["total_reservado_fora_calculo"] == 900
+   and {i["nome"] for i in ciclo["reservas_fora_calculo"]}
+   == {"Aluguel sintético", "Sem data"}
    and any(c["origem"] == "Dívida"
            for c in sal["itens_comprometidos"]))
-ok("bolso estourado mesmo com o outro sobrando",
-   adi["sobra"] == -150 and adi["estourado"]
+ok("reserva não estoura bolso: já foi paga",
+   adi["sobra"] == 650 and not adi["estourado"]
    and sal["sobra"] == 600 and not sal["estourado"]
-   and ciclo["algum_estourado"])
+   and not ciclo["algum_estourado"])
 ok("listas por bolso fecham com os totais",
    sum(c["valor"] for c in adi["itens_comprometidos"])
    == adi["comprometido"]
    and sum(c["valor"] for c in sal["itens_saiu"]) == sal["saiu"]
    and adi["fecha"] and sal["fecha"])
 ok("agregado fecha com o líquido",
-   ciclo["agregado"] == {"entra": 3000.0, "comprometido": 1850.0,
-                         "saiu": 700.0, "sobra": 450.0,
+   ciclo["agregado"] == {"entra": 3000.0, "comprometido": 1050.0,
+                         "saiu": 700.0, "sobra": 1250.0,
                          "fecha": True})
 ok("sem data fica fora, declarado, sem inventar bolso",
    {i["nome"] for i in ciclo["sem_data"]}
-   == {"Sem data", "Sem vencimento"})
+   == {"Sem vencimento"})
 
 # virada de mês/ano e mês especial
 cfg_especial = app.validar_config({
@@ -167,6 +171,11 @@ ok("projeção atravessa a virada de ano por bolso",
 
 # --- AppTest ------------------------------------------------------------
 app.salvar_config(cfg)
+app.salvar_saldos_bancos([{
+    "indice": 0, "banco": "Banco Alfa", "banco_original": "",
+    "item_hash": "b" * 16, "saldo_total": 2000.0,
+    "saldos": [["Conta ····1111", 2000.0, "3" * 16, "BANK"]]}],
+    quando=datetime(2026, 12, 28, 17, 5))
 app.salvar_reserva({"nome": "Aluguel sintético", "valor": 800.0,
                     "banco": "", "data_prevista": "2027-01-05"})
 hoje = date.today()
@@ -208,19 +217,28 @@ for escuro in (False, True):
         rotulo = f"{secao} {'escuro' if escuro else 'claro'}"
         texto = "\n".join(textos(at))
         ok(f"sem exceção: {rotulo}", not at.exception)
-        ok(f"dois bolsos na tela: {rotulo}",
-           "Dois bolsos: adiantamento e salário" in texto
-           and "Bolso Adiantamento" in texto
-           and "Bolso Salário" in texto
-           and "Agregado dos dois bolsos" in texto
-           and "Ciclo atual" in texto
-           and "Próximo ciclo" in texto)
+        if secao == "Visão":
+            ok(f"bolsos resumidos na Visão: {rotulo}",
+               "Abrir o Planejamento" in texto
+               and "Dois bolsos: adiantamento e salário"
+               not in texto)
+        else:
+            ok(f"dois bolsos na tela: {rotulo}",
+               "Dois bolsos: adiantamento e salário" in texto
+               and "Bolso Adiantamento" in texto
+               and "Bolso Salário" in texto
+               and "Agregado dos dois bolsos" in texto
+               and "Ciclo atual" in texto
+               and "Próximo ciclo" in texto)
     at = abrir("Planejamento", escuro=escuro)
     texto = "\n".join(textos(at))
-    ok(f"projeção por bolso no planejamento "
+    ok(f"projeções e balanço no planejamento "
        f"{'escuro' if escuro else 'claro'}",
-       "Projeção dos próximos meses por bolso" in texto
-       and "feriados nacionais" in texto)
+       "Projeções de gastos por mês" in texto
+       and "Balanço do período projetado" in texto
+       and texto.index("Projeções de gastos por mês")
+       < texto.index("Balanço do período projetado")
+       < texto.index("Dois bolsos: adiantamento e salário"))
 
 for secao in ("Visão", "Planejamento"):
     at = abrir(secao, ocultar=True)
@@ -229,7 +247,7 @@ for secao in ("Visão", "Planejamento"):
        and not [t for t in textos(at) if padrao_valor.search(t)])
 
 # clique num bolso abre a lista dele, com voltar
-at = abrir("Visão")
+at = abrir("Planejamento")
 botoes = [b for b in at.button
           if (b.label or "").startswith("Bolso Adiantamento")]
 ok("bolso é clicável", bool(botoes))

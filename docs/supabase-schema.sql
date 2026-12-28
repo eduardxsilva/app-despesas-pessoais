@@ -36,6 +36,14 @@ alter table lancamentos add column if not exists excluido_em text;
 -- Categoria ajustada pelo dono: reclassificação automática não toca.
 alter table lancamentos
   add column if not exists categoria_manual int default 0;
+-- Edição completa: observação, ajuste manual do dono (vence a
+-- ressincronização) e original do banco para restaurar.
+alter table lancamentos
+  add column if not exists observacao text default '';
+alter table lancamentos
+  add column if not exists ajuste_manual int default 0;
+alter table lancamentos
+  add column if not exists original_json text;
 alter table dividas add column if not exists excluido_em text;
 
 create table if not exists configuracao (

@@ -207,21 +207,25 @@ for escuro in (False, True):
         # AppTest agrupa por tipo de elemento, sem ordem do
         # documento: a ordem individuais→agregados é garantida
         # pela função pura (testada acima) e pelo código do painel.
-        ok(f"individuais e agregados na tela: {rotulo}",
-           "Entram no disponível" in texto
-           and "Agregados" in texto
-           and "Conta ····3333" in texto
-           and "Total disponível" in texto
-           and "Saldo livre" in texto)
-        ok(f"saldo mais recente rotulado: {rotulo}",
-           "Saldo mais recente" in texto
-           or "Últimos valores disponíveis" in texto)
+        if secao == "Visão":
+            ok(f"individuais e agregados na tela: {rotulo}",
+               "Entram no disponível" in texto
+               and "Agregados" in texto
+               and "Conta ····3333" in texto
+               and "Total disponível" in texto
+               and "Saldo livre" in texto)
+            ok(f"saldo mais recente rotulado: {rotulo}",
+               "Últimos valores disponíveis" in texto)
+        else:
+            ok(f"painel só na Visão, resumo em {rotulo}",
+               "Últimos valores disponíveis" not in texto
+               and "Ver últimos valores na Visão" in texto)
     at = abrir("Análise", escuro=escuro)
     texto = "\n".join(textos(at))
-    ok(f"análise separa saldo de movimentação "
+    ok(f"análise só com movimentação do período "
        f"{'escuro' if escuro else 'claro'}",
-       "Saldo mais recente · todos os bancos" in texto
-       and "Movimentação no período" in texto)
+       "Movimentação no período" in texto
+       and "Últimos valores disponíveis" not in texto)
 
 for secao in ("Visão", "Banco", "Análise"):
     at = abrir(secao, ocultar=True)
@@ -249,11 +253,10 @@ seletores = [s for s in at.selectbox if s.label == "Banco"]
 ok("análise tem seletor de banco", bool(seletores))
 seletores[0].set_value("Banco Beta").run()
 texto = "\n".join(textos(at))
-ok("análise banco específico mostra saldo dele",
+ok("análise banco específico filtra movimentação, saldo na Visão",
    not at.exception
-   and "Saldo mais recente · Banco Beta" in texto
-   and "Total disponível neste banco" in texto
-   and "Conta ····3333" in texto
-   and "Conta ····1111" not in texto)
+   and "Movimentação no período" in texto
+   and "Ver últimos valores na Visão" in texto
+   and "Últimos valores disponíveis" not in texto)
 
 print(f"\n{TOTAL} verificações OK")

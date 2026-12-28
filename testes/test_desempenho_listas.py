@@ -118,16 +118,16 @@ for escuro in (False, True):
     tema = "escuro" if escuro else "claro"
     ok(f"lista compacta agrupada com divisórias: {tema}",
        ".lista-compacta" in css and ".linha-c" in css
-       and "border-bottom:1px solid var(--borda)" in css)
+       and "border-bottom:1px solid" in css)
     ok(f"valor à direita tabular e negativo em vermelho: {tema}",
        ".linha-c .valor" in css and "tabular-nums" in css
        and ".valor.negativo" in css)
     ok(f"linha clicável com chevron de 48px: {tema}",
        "st-key-linha_clicavel_" in css
        and "flex:0 0 48px" in css)
-    ok(f"nome longo trunca sem esconder o valor: {tema}",
-       "text-overflow:ellipsis" in css
-       and "white-space:nowrap" in css)
+    ok(f"nome longo quebra sem esconder o valor: {tema}",
+       "overflow-wrap:anywhere" in css
+       and "text-overflow:ellipsis" not in css)
 
 html_linha = app._html_linha_compacta(
     "<b>Nome</b>", "detalhe <i>x</i>", "- R$ 10,00",
