@@ -47,9 +47,10 @@ for detalhe in ("", "detalhe qualquer"):
         forte=True)
     ok(f"linha de composição em uma linha só (detalhe={detalhe!r})",
        "\n" not in linha
-       and linha.startswith('<div class="linha-analise">')
+       and linha.startswith('<div class="linha-c')
        and linha.endswith("</div>")
-       and "<strong>R$ 100,00</strong>" in linha)
+       and 'class="valor' in linha
+       and "R$ 100,00" in linha)
 
 ok("escape continua valendo na linha de composição",
    "<script>" not in app._html_linha_composicao(
@@ -162,6 +163,7 @@ at = AppTest.from_file(os.path.join(copia, "app.py"),
                        default_timeout=60)
 at.session_state["navegacao_principal"] = "Planejamento"
 at.run()
+next(b for b in at.button if b.key == "painel_plan_bolsos").click().run()
 texto = "\n".join(markdowns(at)
                   + [str(c.value) for c in at.caption if c.value])
 ok("agregado dos bolsos com detalhe de período e composição",
@@ -171,9 +173,9 @@ ok("agregado dos bolsos com detalhe de período e composição",
    and "Já saiu nos dois bolsos" in texto
    and "lançamentos pagos de despesa e investimento" in texto
    and "Sobra do ciclo" in texto)
-ok("já saiu maior que entra é explicado, sem parecer erro",
-   "passa do que entra neste mês" in texto
-   and "Não é erro de" in texto)
+ok("já saiu maior que entra atrás de Como funciona",
+   "Como funciona" in [str(b.label) for b in at.button]
+   and "passa do que entra neste mês" not in texto)
 ok("valor do agregado em linha HTML única, não em código",
    any("Comprometido nos dois bolsos" in m and "\n" not in m
        for m in markdowns(at)))

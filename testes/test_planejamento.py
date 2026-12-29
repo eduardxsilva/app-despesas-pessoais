@@ -76,13 +76,17 @@ ok("reservado não muda projeção nem saldo final",
    == [l["resultado"] for l in sem_reserva["meses"]]
    and com_reserva["saldo_final"] == sem_reserva["saldo_final"]
    and all(l["reservas"] == 0 for l in com_reserva["meses"]))
+# reserva com uso 05/02 é declarada no ciclo de janeiro, cujo
+# salário paga o começo de fevereiro
+jan = com_reserva["meses"][1]
 fev = com_reserva["meses"][2]
-ok("reservado declarado fora do cálculo no mês dele",
-   fev["mes"] == 2
-   and fev["reservas_fora_calculo"] == 800.0
-   and fev["ciclo"]["total_reservado_fora_calculo"] == 800.0
+ok("reservado declarado fora do cálculo no ciclo que paga",
+   jan["mes"] == 1
+   and jan["reservas_fora_calculo"] == 800.0
+   and jan["ciclo"]["total_reservado_fora_calculo"] == 800.0
+   and fev["reservas_fora_calculo"] == 0.0
    and not any(c["origem"] == "Reserva"
-               for b in fev["ciclo"]["bolsos"].values()
+               for b in jan["ciclo"]["bolsos"].values()
                for c in b["itens_comprometidos"]))
 ok("mês especial respeitado e declarado nos dados",
    fev["especial"] and fev["liquido"] == 2700.0
@@ -109,10 +113,13 @@ ok("detalhe do mês fecha e separa reais de projetados",
 ok("gastos por categoria somam comprometido mais já saiu",
    round(sum(v for _c, v in detalhe["categorias"]), 2)
    == round(fev["comprometido"] + fev["saiu"], 2))
-ok("dívida do mês e reservado fora no detalhe",
-   [d["nome"] for d in detalhe["dividas_mes"]]
+detalhe_jan = app.detalhe_mes_planejamento(jan, LANC)
+ok("dívida e reservado de fevereiro no detalhe de janeiro",
+   [d["nome"] for d in detalhe_jan["dividas_mes"]]
    == ["Fatura sintética"]
-   and detalhe["total_reservado_fora"] == 800.0)
+   and detalhe_jan["total_reservado_fora"] == 800.0
+   and detalhe["dividas_mes"] == []
+   and detalhe["total_reservado_fora"] == 0.0)
 bolsos = fev["ciclo"]["bolsos"]
 ok("balanços quinzenais fecham por bolso",
    all(b["fecha"] for b in bolsos.values())
@@ -169,24 +176,28 @@ for escuro in (False, True):
     at = abrir(escuro)
     texto = textos(at)
     ok(f"estrutura de cima para baixo ({tema})",
-       texto.index("Projeções de gastos por mês")
-       < texto.index("Balanço do período projetado")
-       < texto.index("Dois bolsos: adiantamento e salário")
-       < texto.index("Distribuição da receita"))
-    ok(f"reservado fora declarado ({tema})",
-       "Valor reservado fica fora do cálculo" in texto
-       and "já foi pago/separado" in texto)
+       "Progressão dos próximos meses" in texto
+       and "Distribuição e simulação"
+       in [b.label for b in at.button])
+    ok(f"reservado fora atrás de Como funciona ({tema})",
+       "Como funciona" in [b.label for b in at.button]
+       and "Reservado fora do cálculo" not in texto)
     botoes = [b for b in at.button
-              if str(b.key or "").startswith("prog_planejamento_")]
-    ok(f"12 meses clicáveis ({tema})", len(botoes) == 12)
+              if str(b.key or "").startswith(
+                  "prog_planejamento_resumo_")]
+    ok(f"resumo com meses clicáveis ({tema})",
+       len(botoes) == 4
+       and "Projeção completa de 12 meses e balanço"
+       in [b.label for b in at.button])
     botoes[2].click().run()
     texto = textos(at)
     ok(f"detalhe do mês completo ({tema})",
        not at.exception
-       and "Balanço do mês" in texto
-       and "Balanços quinzenais (dois bolsos)" in texto
+       and "Quanto entra" in texto
+       and "Quanto já saiu" in texto
+       and "Quanto vai sair" in texto
+       and "Balanço" in texto
        and "Gastos por categoria" in texto
-       and "Receitas" in texto
        and "Lançamentos reais do mês" in texto
        and "Reservado, fora do cálculo" in texto
        and "Sobra do mês" in texto

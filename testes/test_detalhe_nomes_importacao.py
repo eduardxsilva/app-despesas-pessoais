@@ -381,7 +381,7 @@ for escuro in (False, True):
     ok(f"cartões com valores que fecham ({rotulo_tema})",
        "1.300,00" in texto and "750,00" in texto
        and "550,00" in texto)
-    at = _clicar(at, "detalhe_btn_livre")
+    at = _clicar(at, "detalhe_btn_inicio")
     texto = _texto(at)
     ok(f"Ver detalhes mostra composição ({rotulo_tema})",
        "De onde vem o saldo livre" in texto
@@ -399,7 +399,7 @@ for escuro in (False, True):
 at = _rodar("Início")
 at.session_state["ocultar_valores"] = True
 at.run()
-at = _clicar(at, "detalhe_btn_livre")
+at = _clicar(at, "detalhe_btn_inicio")
 texto = _texto(at)
 ok("ocultar valores cobre a composição",
    "1.300,00" not in texto and "550,00" not in texto

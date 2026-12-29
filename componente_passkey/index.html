@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="pt-BR">
+<head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:transparent}
+  button{width:100%;min-height:52px;border:0;border-radius:14px;background:#0B5A52;color:#fff;
+         font-size:16px;font-weight:650;cursor:pointer;padding:12px 16px}
+  button:active{opacity:.85}
+  button:disabled{opacity:.55;cursor:default}
+  #msg{font-size:14px;line-height:1.45;margin-top:8px;color:#8A1F1F;text-align:center}
+  @media (prefers-color-scheme:dark){#msg{color:#F2A9A9}}
+</style></head>
+<body>
+<button id="btn" type="button">Face ID</button>
+<div id="msg" role="alert"></div>
+<script>
+"use strict";
+let args = null;
+function enviar(tipo, dados) {
+  window.parent.postMessage(Object.assign(
+    {isStreamlitMessage: true, type: tipo}, dados || {}), "*");
+}
+function b64urlParaBytes(texto) {
+  const b64 = texto.replace(/-/g, "+").replace(/_/g, "/")
+    + "=".repeat((4 - texto.length % 4) % 4);
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
+function bytesParaB64url(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let bin = "";
+  bytes.forEach(b => bin += String.fromCharCode(b));
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+function preparar(opcoes, acao) {
+  const o = JSON.parse(JSON.stringify(opcoes));
+  o.challenge = b64urlParaBytes(o.challenge);
+  if (acao === "cadastrar") {
+    o.user.id = b64urlParaBytes(o.user.id);
+    (o.excludeCredentials || []).forEach(
+      c => c.id = b64urlParaBytes(c.id));
+  } else {
+    (o.allowCredentials || []).forEach(
+      c => c.id = b64urlParaBytes(c.id));
+  }
+  return o;
+}
+window.addEventListener("message", (evento) => {
+  if (!evento.data || evento.data.type !== "streamlit:render") return;
+  args = evento.data.args || {};
+  document.getElementById("btn").textContent =
+    args.rotulo || "Face ID";
+  enviar("streamlit:setFrameHeight", {height: 64});
+});
+enviar("streamlit:componentReady", {apiVersion: 1});
+document.getElementById("btn").addEventListener("click", async () => {
+  const btn = document.getElementById("btn");
+  const msg = document.getElementById("msg");
+  msg.textContent = "";
+  if (!args || !window.PublicKeyCredential) {
+    msg.textContent = "Este aparelho ou navegador não oferece " +
+      "passkey aqui. Use a senha.";
+    return;
+  }
+  btn.disabled = true;
+  try {
+    let credencial;
+    if (args.acao === "cadastrar") {
+      credencial = await navigator.credentials.create(
+        {publicKey: preparar(args.opcoes, "cadastrar")});
+    } else {
+      credencial = await navigator.credentials.get(
+        {publicKey: preparar(args.opcoes, "entrar")});
+    }
+    const r = credencial.response;
+    const dados = {
+      id: credencial.id,
+      response: {
+        clientDataJSON: bytesParaB64url(r.clientDataJSON),
+      },
+    };
+    if (args.acao === "cadastrar") {
+      dados.response.attestationObject =
+        bytesParaB64url(r.attestationObject);
+    } else {
+      dados.response.authenticatorData =
+        bytesParaB64url(r.authenticatorData);
+      dados.response.signature = bytesParaB64url(r.signature);
+    }
+    enviar("streamlit:setComponentValue", {value: {
+      acao: args.acao, desafio: args.desafio, dados: dados}});
+  } catch (erro) {
+    // Cancelamento e bloqueio da plataforma caem aqui. Nada de
+    // biometria sai do aparelho; só o nome do erro volta.
+    msg.textContent = (erro && erro.name === "NotAllowedError")
+      ? "Face ID cancelado ou não permitido neste contexto. " +
+        "Use a senha ou o manter conectado."
+      : "Não foi possível usar o Face ID aqui. Use a senha.";
+    enviar("streamlit:setComponentValue", {value: {
+      acao: args.acao, desafio: args.desafio,
+      erro: (erro && erro.name) || "erro"}});
+  } finally {
+    btn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>

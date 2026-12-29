@@ -86,7 +86,7 @@ destinos = app.destinos_recorrentes(
     lancamentos, inicio, fim, {}, hoje=date(2026, 12, 28))
 ok("pagamento de fatura fora dos destinos",
    all("fatura" not in d["rotulo"].lower() for d in destinos))
-ok("ranking por impacto anual",
+ok("ranking por total real lançado",
    [d["total_periodo"] for d in destinos]
    == sorted((d["total_periodo"] for d in destinos),
              reverse=True)
@@ -94,20 +94,10 @@ ok("ranking por impacto anual",
 delivery = next(d for d in destinos
                 if d["rotulo"] == "Delivery Exemplo")
 dias = (fim - inicio).days + 1
-ok("anualização fecha com a premissa",
-   delivery["custo_anualizado"]
-   == round(1600 * 365.25 / dias, 2)
-   and delivery["custo_mensal"]
-   == round(delivery["custo_anualizado"] / 12, 2))
-ok("economia parar/metade/10/20 fecha",
-   delivery["economia_parar_ano"]
-   == delivery["custo_anualizado"]
-   and delivery["economia_metade_ano"]
-   == round(delivery["custo_anualizado"] / 2, 2)
-   and delivery["economia_20_ano"]
-   == round(delivery["custo_anualizado"] * 0.2, 2)
-   and delivery["economia_10_ano"]
-   == round(delivery["custo_anualizado"] * 0.1, 2))
+ok("sem anualização nem economia estimada",
+   "custo_anualizado" not in delivery
+   and "economia_parar_ano" not in delivery
+   and delivery["total_periodo"] == 1600.0)
 ok("frequência, típico e última",
    delivery["frequencia"] == "semanal"
    and delivery["valor_tipico"] == 80.0
@@ -176,7 +166,7 @@ ok("saldo do cartão é a fatura",
    app.fatura_do_cartao(500.0, 2000.0, 1500.0)
    == (500.0, "saldo_cartao"))
 ok("limite exibido como saldo não vira dívida",
-   app.fatura_do_cartao(4200.0, 4200.0, 4200.0)
+   app.fatura_do_cartao(5800.0, 5800.0, 5800.0)
    == (None, "limite_sem_fatura"))
 ok("saldo zerado com limite usado é fatura",
    app.fatura_do_cartao(0.0, 2000.0, 1400.0)
@@ -207,10 +197,10 @@ def saldos_cartoes():
               "PAYMENT_ACCOUNT", 2000.0, 1400.0,
               {"vencimento_fatura": "2027-01-05",
                "fatura_api_status": "erro"}]]},
-        {"indice": 2, "banco": "Banco C", "saldo_total": 4200.0,
+        {"indice": 2, "banco": "Banco C", "saldo_total": 5800.0,
          "saldos": [
-             ["Cartão ····3333", 4200.0, "c" * 16,
-              "CREDIT/CREDIT_CARD", 4200.0, 4200.0,
+             ["Cartão ····3333", 5800.0, "c" * 16,
+              "CREDIT/CREDIT_CARD", 5800.0, 5800.0,
               {"fatura_api_status": "sem_fatura"}]]},
         {"indice": 3, "banco": "Banco D", "saldo_total": -200.0,
          "saldos": [

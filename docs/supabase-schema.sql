@@ -106,3 +106,33 @@ grant all privileges on table public.auditoria to service_role;
 grant all privileges on table public.metas to service_role;
 grant all privileges on table public.reservas to service_role;
 grant usage, select on all sequences in schema public to service_role;
+
+-- Manter conectado + Face ID (passkey): o token de sessão é
+-- guardado só como hash com salt; a passkey guarda só a chave
+-- pública. RLS ligado sem políticas para anon/authenticated,
+-- como as demais tabelas. Sem estas tabelas, manter conectado
+-- e Face ID não funcionam (o app avisa e segue só com senha).
+create table if not exists sessoes_persistentes (
+  seletor text primary key,
+  token_hash text not null,
+  salt text not null,
+  versao_senha text not null,
+  criado_em bigint not null,
+  expira_em bigint not null,
+  ultimo_uso bigint not null,
+  revogado_em bigint
+);
+create table if not exists passkeys (
+  credential_id text primary key,
+  chave_x text not null,
+  chave_y text not null,
+  contador bigint not null default 0,
+  versao_senha text not null,
+  criado_em bigint not null,
+  ultimo_uso bigint,
+  revogado_em bigint
+);
+alter table sessoes_persistentes enable row level security;
+alter table passkeys enable row level security;
+grant all privileges on table public.sessoes_persistentes to service_role;
+grant all privileges on table public.passkeys to service_role;

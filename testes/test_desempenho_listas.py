@@ -145,8 +145,9 @@ ok("sem expander renderizando conteúdo fechado",
    "st.expander(" not in fonte and ".expander(" not in fonte)
 ok("painéis preguiçosos no lugar dos expanders",
    fonte.count("_painel_preguicoso(") >= 15)
-ok("botão Atualizar dados e idade do cache na tela",
-   "Atualizar dados" in fonte and "Dados em cache de" in fonte)
+ok("botão Atualizar e idade dos dados em frase humana",
+   "Atualizar" in fonte and "_frase_idade_dados" in fonte
+   and "Dados em cache de" not in fonte)
 ok("feedback de carregamento na primeira leitura",
    "Carregando seus dados" in fonte)
 

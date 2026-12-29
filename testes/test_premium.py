@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Testes do redesign premium + robustez de dados.
+"""Testes do redesign premium + robustez de dados (28/12/2026).
 
 Dados fictícios, SQLite temporário, Supabase simulado por mock.
 Rodar: python testes/test_premium.py
@@ -121,7 +121,9 @@ def erro_http(codigo):
 
 
 def mock_sem_coluna(metodo, caminho, corpo=None, prefer=None):
-    if "select=id" in caminho or "select=chave" in caminho:
+    if ("select=id" in caminho or "select=chave" in caminho
+            or "select=seletor" in caminho
+            or "select=credential_id" in caminho):
         raise erro_http(404)
     if "excluido_em" in caminho:
         raise erro_http(400)
@@ -155,8 +157,8 @@ app.USA_SUPABASE = False
 
 # ---- tema ----
 ok("css claro", "#F7FAF9" in app.css_tema(False))
-ok("css escuro", "#0B1220" in app.css_tema(True))
-ok("fonte Manrope com fallback", "Manrope" in app.css_tema(False))
+ok("css escuro preto", "#000000" in app.css_tema(True) and "#0B1220" not in app.css_tema(True))
+ok("fonte do sistema sem rede externa", "font-family:-apple-system" in app.css_tema(False) and "@import" not in app.css_tema(False))
 ok("sql de atualização idempotente",
    "create table if not exists metas" in app.SQL_ATUALIZACAO_SUPABASE
    and "enable row level security" in app.SQL_ATUALIZACAO_SUPABASE)

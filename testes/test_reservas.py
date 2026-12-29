@@ -40,7 +40,7 @@ for nome, args in [
         ("valor negativo", ("X", -5)),
         ("valor NaN", ("X", float("nan"))),
         ("status inválido", ("X", 10, "", None, "", "congelada")),
-        ("data inválida", ("X", 10, "", "05/03/2027"))]:
+        ("data inválida", ("X", 10, "", "05/01/2027"))]:
     try:
         app.validar_reserva(*args)
         ok(f"rejeita {nome}", False)
@@ -48,8 +48,8 @@ for nome, args in [
         ok(f"rejeita {nome}", True)
 ok("documento mascarado no nome/observação",
    "123" not in app.validar_reserva(
-       "Pagar " + "123" + ".456.789-09", 10, "", None,
-       "cpf " + "123" + ".456.789-09")["nome"])
+       "Pagar 123.456.789-09", 10, "", None,
+       "cpf 123.456.789-09")["nome"])
 
 # ---- CRUD local ----
 app.salvar_reserva({"nome": "Aluguel", "valor": 900,

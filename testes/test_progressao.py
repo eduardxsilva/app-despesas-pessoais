@@ -65,9 +65,9 @@ ok("começa no mês atual", dados["meses"][0]["atual"]
 atual = dados["meses"][0]
 ok("mês atual: só entrada futura conta",
    atual["entra_considerado"] == 1800.0)
-ok("mês atual: variável restante", atual["variavel"] == 200.0)
+ok("mês atual: sem estimativa", atual["variavel"] == 0.0)
 ok("mês atual fecha",
-   atual["resultado"] == round(1800 - 1050 - 200, 2)
+   atual["resultado"] == round(1800 - 1050, 2)
    and atual["saldo"] == round(1000 + atual["resultado"], 2))
 futuro = dados["meses"][1]
 ok("mês futuro: líquido cheio por bolso",
@@ -78,7 +78,7 @@ ok("mês futuro: comprometido com investimento",
    futuro["comprometido"] == 1050.0
    and futuro["investimento"] == 200.0
    and futuro["recorrentes"] == 850.0)
-ok("mês futuro: variável médio cheio", futuro["variavel"] == 300.0)
+ok("mês futuro: sem estimativa", futuro["variavel"] == 0.0)
 # acumulado fecha mês a mês
 saldo = 1000.0
 fecha = True
@@ -92,9 +92,9 @@ sem = app.progressao_meses(1000.0, hoje=HOJE, meses=12,
                            config=CONFIG, lancamentos=LANC,
                            reservas=[], dividas=[],
                            incluir_variavel=False)
-ok("cenário sem variável é maior",
-   sem["saldo_final"] > dados["saldo_final"]
-   and all(l["variavel"] == 0 for l in sem["meses"]))
+ok("sem cenário estimado: mesmo saldo",
+   sem["saldo_final"] == dados["saldo_final"]
+   and all(l["variavel"] == 0 for l in dados["meses"]))
 
 # mês negativo alertado
 config_pobre = dict(CONFIG, liquido_padrao=900.0,
@@ -111,9 +111,12 @@ divida = [{"credor": "Fatura cartão", "valor_atual": 500.0,
 com_divida = app.progressao_meses(1000.0, hoje=HOJE, meses=12,
                                   config=CONFIG, lancamentos=LANC,
                                   reservas=[], dividas=divida)
+# vencimento 10/02 é pago pelo salário de janeiro
+jan = com_divida["meses"][1]
 fev = com_divida["meses"][2]
-ok("fatura entra no mês do vencimento",
-   fev["mes"] == 2 and fev["dividas"] == 500.0)
+ok("fatura entra no ciclo do salário que a paga",
+   jan["mes"] == 1 and jan["dividas"] == 500.0
+   and fev["dividas"] == 0.0)
 
 # AppTest: Planejamento e Visão, dois temas, ocultar, clique
 from streamlit.testing.v1 import AppTest  # noqa: E402
@@ -157,22 +160,23 @@ for escuro in (False, True):
     at = abrir("Planejamento", escuro)
     texto = textos(at)
     ok(f"progressão no Planejamento ({tema})",
-       "Projeções de gastos por mês" in texto
+       "Progressão dos próximos meses" in texto
        and "mês atual" in texto
-       and "Saldo em 12 meses, com variável" in texto
-       and "Saldo em 12 meses, sem variável" in texto)
-    ok(f"premissas visíveis ({tema})",
-       "sem receita nova inventada" in texto
-       and "Gasto variável estimado" in texto)
+       and "Saldo em 12 meses" not in texto
+       and "variável estimado" not in texto.lower())
+    ok(f"sem texto explicativo ({tema})",
+       "Reservado fora do cálculo" not in texto
+       and "Recorrentes ativos entram" not in texto)
     botoes = [b for b in at.button
-              if str(b.key or "").startswith("prog_planejamento_")]
-    ok(f"12 meses clicáveis ({tema})", len(botoes) == 12)
+              if str(b.key or "").startswith(
+                  "prog_planejamento_resumo_")]
+    ok(f"resumo com meses clicáveis ({tema})", len(botoes) == 4)
     botoes[1].click().run()
     texto = textos(at)
     ok(f"clique abre detalhe do mês ({tema})",
-       not at.exception and "Bolso Adiantamento" in texto
-       and "comprometido por tipo" in texto
-       and "Saldo projetado acumulado" in texto)
+       not at.exception and "Quanto entra" in texto
+       and "Quanto vai sair" in texto
+       and "Saldo acumulado" in texto)
     at = abrir("Início", escuro)
     texto = textos(at)
     ok(f"sem progressão nem atalho no Início ({tema})",

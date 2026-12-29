@@ -104,6 +104,7 @@ def textos(at):
     return "\n".join(str(p) for p in partes)
 
 
+app.salvar_config({})
 for escuro in (False, True):
     tema = "escuro" if escuro else "claro"
     at = abrir("Planejamento", escuro)
@@ -111,7 +112,7 @@ for escuro in (False, True):
     ok(f"aviso de entradas não configuradas ({tema})",
        "Entradas não configuradas" in texto
        and "Configurar salário e adiantamento" in texto
-       and "não configurado" in texto)
+       and "nenhuma entrada é inventada" in texto)
     ok(f"sem zero enganoso na progressão ({tema})",
        "entradas R$ 0,00" not in texto
        and "entra R$ 0,00" not in texto)

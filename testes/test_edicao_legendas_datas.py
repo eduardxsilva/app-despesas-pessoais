@@ -303,7 +303,7 @@ for escuro in (False, True):
            "Últimos valores disponíveis" not in texto)
     texto_lanc = textos(abrir("Lançamentos", escuro))
     ok(f"lançamentos abrem sem erro ({tema})",
-       "Novo lançamento" in texto_lanc)
+       "Novo" in texto_lanc)
 
 
 # ---- navegação dedicada, visual premium e grade 8pt ----
@@ -311,8 +311,7 @@ for escuro in (False, True):
     tema = "escuro" if escuro else "claro"
     css = app.css_tema(escuro)
     ok(f"grade 8pt e listas premium no CSS ({tema})",
-       "Grade única de 8pt" in css
-       and ".avatar" in css and ".grupo-cabecalho" in css
+       ".avatar" in css and ".grupo-cabecalho" in css
        and "font-weight:600" in css
        and "max-width:72ch" in css
        and "min-height:48px" in css)

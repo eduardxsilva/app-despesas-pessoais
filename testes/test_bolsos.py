@@ -115,19 +115,21 @@ ok("entra: adiantamento dia 15 e salário líquido menos ele",
    and sal["entra"] == 1800
    and sal["data_entrada"] == "2027-01-29")
 ok("compromisso pago conta uma vez só, no já saiu",
-   adi["comprometido"] == 50 and adi["saiu"] == 500
+   # pendente dia 10/01 pertence ao salário de dezembro
+   adi["comprometido"] == 0 and adi["saiu"] == 500
    and [c["nome"] for c in adi["itens_ja_saiu"]] == ["Conta A"])
 ok("reservado fora do cálculo, dívida depois do corte",
    not any(c["origem"] == "Reserva"
            for b in ciclo["bolsos"].values()
            for c in b["itens_comprometidos"])
-   and ciclo["total_reservado_fora_calculo"] == 900
+   # reserva com uso 05/01 é do ciclo de dezembro; sem data fica
+   and ciclo["total_reservado_fora_calculo"] == 100
    and {i["nome"] for i in ciclo["reservas_fora_calculo"]}
-   == {"Aluguel sintético", "Sem data"}
+   == {"Sem data"}
    and any(c["origem"] == "Dívida"
            for c in sal["itens_comprometidos"]))
 ok("reserva não estoura bolso: já foi paga",
-   adi["sobra"] == 650 and not adi["estourado"]
+   adi["sobra"] == 700 and not adi["estourado"]
    and sal["sobra"] == 600 and not sal["estourado"]
    and not ciclo["algum_estourado"])
 ok("listas por bolso fecham com os totais",
@@ -136,8 +138,9 @@ ok("listas por bolso fecham com os totais",
    and sum(c["valor"] for c in sal["itens_saiu"]) == sal["saiu"]
    and adi["fecha"] and sal["fecha"])
 ok("agregado fecha com o líquido",
-   ciclo["agregado"] == {"entra": 3000.0, "comprometido": 1050.0,
-                         "saiu": 700.0, "sobra": 1250.0,
+   ciclo["agregado"] == {"entra": 3000.0, "comprometido": 1000.0,
+                         "saiu": 700.0, "sobra": 1300.0,
+                         "receitas_recorrentes": 0.0,
                          "fecha": True})
 ok("sem data fica fora, declarado, sem inventar bolso",
    {i["nome"] for i in ciclo["sem_data"]}
@@ -222,7 +225,11 @@ for escuro in (False, True):
                "Dois bolsos: adiantamento e salário"
                not in texto)
         else:
-            ok(f"dois bolsos na tela: {rotulo}",
+            botao = next(b for b in at.button
+                         if b.key == "painel_plan_bolsos")
+            botao.click().run()
+            texto = "\n".join(textos(at))
+            ok(f"dois bolsos a um toque: {rotulo}",
                "Dois bolsos: adiantamento e salário" in texto
                and "Bolso Adiantamento" in texto
                and "Bolso Salário" in texto
@@ -233,10 +240,9 @@ for escuro in (False, True):
     texto = "\n".join(textos(at))
     ok(f"projeções e balanço no planejamento "
        f"{'escuro' if escuro else 'claro'}",
-       "Projeções de gastos por mês" in texto
-       and "Balanço do período projetado" in texto
-       and texto.index("Projeções de gastos por mês")
-       < texto.index("Balanço do período projetado")
+       "Progressão dos próximos meses" in texto
+       and "Projeção completa de 12 meses e balanço" in texto
+       and texto.index("Progressão dos próximos meses")
        < texto.index("Dois bolsos: adiantamento e salário"))
 
 for secao in ("Início", "Planejamento"):
@@ -247,8 +253,11 @@ for secao in ("Início", "Planejamento"):
 
 # clique num bolso abre a lista dele, com voltar
 at = abrir("Planejamento")
+next(b for b in at.button
+     if b.key == "painel_plan_bolsos").click().run()
 botoes = [b for b in at.button
-          if (b.label or "").startswith("Bolso Adiantamento")]
+          if (b.key or "").startswith("bolso_")
+          and b.key.endswith("_adiantamento")]
 ok("bolso é clicável", bool(botoes))
 botoes[0].click().run()
 texto = "\n".join(textos(at))

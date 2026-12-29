@@ -178,24 +178,24 @@ for escuro in (False, True):
                 ok(f"ocultar valores não vaza: {rotulo}",
                    not vazamentos)
 
-# ---- cartão/limite nunca é saldo disponível (cartão/limite) ----
+# ---- cartão/limite nunca é saldo disponível (bug Mercado Pago) ----
 saldos_cartao = {"quando": "2026-12-28", "saldo_total": 0.0,
                  "bancos": [{"indice": 0, "banco": "Banco Cartão",
-                             "saldo_total": 4200.0,
+                             "saldo_total": 5800.0,
                              "saldos": [
-                                 ["Conta ····1234", 4200.0, "e" * 16,
-                                  "CREDIT/CREDIT_CARD", 4200.0,
-                                  4200.0],
+                                 ["Conta ····0927", 5800.0, "e" * 16,
+                                  "CREDIT/CREDIT_CARD", 5800.0,
+                                  5800.0],
                                  ["Conta ····1111", 200.0, "f" * 16,
                                   "BANK/CHECKING_ACCOUNT"]]}]}
 resumo_cartao = app.resumo_saldos_bancos(saldos_cartao, {})
 ok("limite/fatura de cartão fora do disponível",
    resumo_cartao["disponivel_total"] == 200.0
-   and resumo_cartao["fora_total"] == 4200.0)
+   and resumo_cartao["fora_total"] == 5800.0)
 conta_cartao = resumo_cartao["por_banco"][0]["contas"][0]
 ok("limite guardado separado do saldo",
-   conta_cartao["limite"] == 4200.0
-   and conta_cartao["limite_disponivel"] == 4200.0)
+   conta_cartao["limite"] == 5800.0
+   and conta_cartao["limite_disponivel"] == 5800.0)
 # Saldo igual ao limite com limite todo disponível é só o
 # limite exibido como saldo: não vira dívida (correção
 # posterior ao bug; fatura de verdade vira, ver

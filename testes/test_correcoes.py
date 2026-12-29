@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Testes das correções da auditoria + regressões.
+"""Testes das correções da auditoria (28/12/2026) + regressões.
 
 Dados fictícios, banco SQLite temporário, sem rede e sem produção.
 Rodar:  python testes/test_correcoes.py
@@ -39,7 +39,7 @@ def espera_erro(nome, funcao):
     ok(nome, False)
 
 
-# ---- hash de senha ----
+# ---- HIGH-01/LOW-01: hash de senha ----
 hash_guardado = app.gerar_hash_senha("senha-ficticia-longa-123",
                                      iteracoes=100_000)
 ok("hash no formato versionado",
@@ -55,7 +55,7 @@ ok("hash com iterações baixas demais rejeitado",
    not app._verificar_hash_senha(
        "x", app.gerar_hash_senha("x", iteracoes=1000)))
 
-# ---- bloqueio progressivo global ----
+# ---- MED-02: bloqueio progressivo global ----
 app._registrar_sucesso_senha()
 atrasos = [app._registrar_falha_senha(agora=1000.0) for _ in range(6)]
 ok("atraso progressivo 1,2,4,8,300,600",
@@ -64,23 +64,23 @@ ok("bloqueio ativo após falhas", app._segundos_bloqueio(1000.0) > 0)
 app._registrar_sucesso_senha()
 ok("sucesso zera o bloqueio", app._segundos_bloqueio(1000.0) == 0)
 
-# ---- mascaramento de documentos ----
+# ---- MED-05: mascaramento de documentos ----
 ok("CPF formatado mascarado",
-   app.mascarar_documentos("Pix para " + "123" + ".456.789-09 teste")
+   app.mascarar_documentos("Pix para 123.456.789-09 teste")
    == "Pix para ***.***.***-** teste")
 ok("CNPJ mascarado",
-   "12.345" + ".678/0001-90" not in app.mascarar_documentos(
-       "Boleto " + "12" + ".345.678/0001-90"))
+   "12.345.678/0001-90" not in app.mascarar_documentos(
+       "Boleto 12.345.678/0001-90"))
 ok("número longo mascarado mantendo 2 dígitos",
    app.mascarar_documentos("conta 12345678901") == "conta ***01")
 ok("valor e data curtos intactos",
    app.mascarar_documentos("mercado 2026") == "mercado 2026")
 lanc = app.mapear_transacao_pluggy({
     "id": "tx1", "amount": -50.0, "date": "2026-12-01",
-    "description": "Pix enviado para Fulano " + "123" + ".456.789-09"})
+    "description": "Pix enviado para Fulano 123.456.789-09"})
 ok("importação Pluggy já mascara", "123.456" not in lanc["descricao"])
 
-# ---- caminho Pluggy/Supabase ----
+# ---- LOW-06: caminho Pluggy/Supabase ----
 for caminho_ruim in ("//evil.com/x", "/../auth", "/auth/../items",
                      "https://evil.com", "/desconhecido", "/auth\\x"):
     espera_erro(f"pluggy rejeita {caminho_ruim}",
@@ -94,7 +94,7 @@ ok("caminho supabase válido aceito",
    app._validar_caminho_api("lancamentos?id=eq.1",
                             app._TABELAS_SUPABASE))
 
-# ---- configuração pessoal fora do código ----
+# ---- MED-01: configuração pessoal fora do código ----
 app.criar_tabelas_locais()
 config = app.carregar_config()
 ok("configuração padrão zerada", config["liquido_padrao"] == 0
@@ -168,7 +168,7 @@ ok("manual antigo preservado",
    any(l["descricao"] == "Manual antigo"
        for l in app.listar_lancamentos()))
 
-# ---- backup criptografado ida e volta ----
+# ---- MED-03: backup criptografado ida e volta ----
 app.salvar_divida({
     "credor": "Credor fictício", "valor_original": 100.0,
     "valor_atual": 80.0, "data_negativacao": "2026-12-01",

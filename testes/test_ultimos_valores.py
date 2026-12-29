@@ -252,10 +252,10 @@ seletores = [s for s in at.selectbox if s.label == "Banco"]
 ok("análise tem seletor de banco", bool(seletores))
 seletores[0].set_value("Banco Beta").run()
 texto = "\n".join(textos(at))
-ok("análise banco específico filtra movimentação, saldo em Bancos",
+ok("análise banco específico filtra movimentação, sem repetir saldo",
    not at.exception
    and "Movimentação no período" in texto
-   and "Ver últimos valores" in texto
+   and "Ver últimos valores" not in texto
    and "Últimos valores disponíveis" not in texto)
 
 print(f"\n{TOTAL} verificações OK")

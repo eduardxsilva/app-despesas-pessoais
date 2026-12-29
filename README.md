@@ -44,9 +44,26 @@ assistente de configuração.
   ignorar) e nome de cada banco.
 - **Dados**: configuração pessoal, backup criptografado com
   restauração, exportação CSV, lixeira e diagnóstico das tabelas.
-- Tema claro/escuro, ocultar valores, layout calculado para celular
-  (390px), datas em dd/mm/aaaa e senha própria com bloqueio
-  progressivo. Cada aba é uma tela dedicada: controles de período
+- Tema claro ou escuro preto verdadeiro **lembrado neste
+  aparelho** (cookie só com "escuro"/"claro" + preferência na
+  configuração; sair não apaga o tema, e a tela de senha já abre
+  no tema salvo quando o cookie persiste), ocultar valores, layout
+  calculado para celular (390×844), datas em dd/mm/aaaa e senha
+  própria com bloqueio progressivo. Listas mostram título e número
+  principal, com detalhe ao tocar; vencimentos são só leitura.
+  Projeções usam só valores reais e lançados (recorrentes do
+  cadastro e lançamentos marcados como recorrentes entram em cada
+  mês futuro), sem estimativas nem médias históricas. Textos
+  explicativos ficam atrás do botão "Como funciona".
+- **Manter conectado neste aparelho** (opcional, desmarcado por
+  padrão): token opaco de 30 dias guardado no banco só como hash
+  com salt, com rotação a cada entrada e revogação ao sair, ao
+  trocar a senha ou pelo botão "Desconectar todos os aparelhos".
+  Ações sensíveis continuam pedindo a senha.
+- **Face ID / passkey** (WebAuthn): cadastro em Mais → Dados →
+  Segurança, após senha e reautenticação; a biometria nunca sai do
+  aparelho, o servidor guarda só a chave pública. Senha continua
+  como caminho de reserva. Cada aba é uma tela dedicada: controles de período
   e pesquisa ficam na Visão (e o seletor de mês, dentro das abas
   que usam período).
 
@@ -165,6 +182,17 @@ conecte os bancos na seção Banco ou lance manualmente.
   declarado na tela.
 - Projeções são contas simples com premissas visíveis, sem
   rendimento presumido e sem promessa de resultado.
+- Manter conectado: o Streamlit não oferece cookie HttpOnly ao
+  aplicativo, então o cookie de sessão é gravado por componente e
+  pode não persistir em alguns ambientes (recarregar a página pode
+  voltar para a tela de senha). Use só em aparelho seu; Face ID e
+  senha seguem como caminhos de entrada. Não é promessa de
+  funcionamento em todo deploy.
+- Face ID exige HTTPS e o domínio real do seu deploy (o RP da
+  passkey é o domínio do aplicativo); trocar de domínio exige
+  cadastrar de novo. Sem as tabelas `sessoes_persistentes` e
+  `passkeys` do schema, os dois recursos avisam e o aplicativo
+  segue só com senha.
 - Planos gratuitos têm limites (um aplicativo privado no Streamlit
   Cloud, pausa por inatividade no Supabase gratuito).
 

@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """Paginação real do Supabase/PostgREST (teto de 1000 linhas).
 
-Regressão do corte em 1000 linhas por resposta: a listagem pedia limit=5000 numa chamada só e o
+Regressão do print "Dados de 16/05/2026 a 28/12/2026 (1000
+lançamento(s))": a listagem pedia limit=5000 numa chamada só e o
 PostgREST cortava a resposta em 1000 (max rows), sem aviso.
 Mock simula esse corte; dados sintéticos, cópia isolada.
 Rodar: python testes/test_paginacao_supabase.py
@@ -149,7 +150,7 @@ app.USA_SUPABASE = False
 
 # ---- _supabase_request real: count=exact e Content-Range ----
 app.SUPABASE_URL = "https://exemplo.supabase.co"
-app.SUPABASE_KEY = "chave-secreta-de-teste"
+app.SUPABASE_KEY = "sb_secret_teste"
 app.SUPABASE_JWT = ""
 capturado = {}
 
