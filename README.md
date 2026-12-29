@@ -213,3 +213,16 @@ for t in testes/test_*.py; do python "$t" || break; done
 ## Licença
 
 MIT. Veja [`LICENSE`](LICENSE).
+
+## Ícones de bancos
+
+Os arquivos em `icones-bancos/` são usados localmente, sem hotlink.
+Nubank, Mercado Pago, PicPay, PagSeguro, Neon, Cora e Modal são ícones
+reais do projeto Simple Icons (https://simpleicons.org), distribuídos
+sob CC0 1.0 Universal; as marcas pertencem aos respectivos donos e o
+uso aqui é apenas identificação da conta do próprio usuário. Os demais
+(Itaú, C6 Bank, RecargaPay, Banco do Brasil, Bradesco, Santander, Caixa,
+Inter, Stone, XP, BTG Pactual, Safra, Sicredi, Sicoob, Pan, Citibank,
+Banrisul, Original, Agibank, Digio, Efí e Asaas) não existem no Simple
+Icons e usam símbolo simplificado próprio na cor oficial aproximada.
+Banco desconhecido cai para a inicial colorida.

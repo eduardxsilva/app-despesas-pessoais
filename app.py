@@ -5597,7 +5597,7 @@ def gasto_variavel_medio(lancamentos, hoje=None, meses_media=3,
             ano, mes = ano - 1, 12
         janela.append((ano, mes))
     com_dado = [m for m in janela if m in totais]
-    media = (round(sum(totais[m] for m in janela) / meses_media, 2)
+    media = (round(sum(totais.get(m, 0.0) for m in janela) / meses_media, 2)
              if com_dado else 0.0)
     # Variável já gasto no mês atual (para o restante estimado).
     atual = 0.0
@@ -6994,6 +6994,142 @@ def css_tema(escuro=False):
   [tabindex]:focus-visible {{
     outline:3px solid var(--primaria-viva) !important;
     outline-offset:2px; }}
+
+  /* ===== Correção UX/UI 28/12 (AUDITORIA-UXUI-CSS.md) =====
+     Camada final, especificidade maior: valor nunca quebra,
+     navegação de uma linha, cabeçalho compacto, nada cortado. */
+  .block-container {{ overflow-x:visible; }}
+  div[data-testid="stVerticalBlock"] {{ gap:12px; }}
+  /* Colunas nunca estouram: min-width:0 em vez de 150px. */
+  div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {{
+    min-width:0 !important; }}
+  /* Valor monetário é átomo: não quebra, não encolhe. */
+  .linha-c .valor, .grupo-cabecalho .grupo-total,
+  .linha-analise > div:last-child, .vencimento > div:last-child,
+  [data-testid="stMetricValue"] {{
+    white-space:nowrap !important; flex:0 0 auto !important;
+    overflow-wrap:normal !important; word-break:normal !important;
+    font-variant-numeric:tabular-nums; }}
+  .linha-analise > div:first-child, .vencimento > div:first-child {{
+    flex:1 1 auto; min-width:0; overflow-wrap:break-word; }}
+  .linha-c .titulo {{ overflow-wrap:break-word;
+    display:-webkit-box; -webkit-line-clamp:2;
+    -webkit-box-orient:vertical; overflow:hidden; }}
+  .linha-c .detalhe {{ overflow-wrap:break-word; }}
+  .cartao-saldo .valor {{ overflow-wrap:normal; white-space:nowrap;
+    font-size:clamp(1.7rem,8vw,2.6rem); }}
+  /* Chevron integrado: sem caixa, alvo de 48px. */
+  [class*="st-key-linha_clicavel_"] .stButton > button {{
+    background:transparent !important; border:none !important;
+    box-shadow:none !important; width:48px; min-width:48px; }}
+  /* Segmentados: uma linha, rolagem horizontal se não couber. */
+  div[data-testid="stSegmentedControl"] div:has(> button) {{
+    display:flex !important; flex-wrap:nowrap !important;
+    overflow-x:auto !important; scrollbar-width:none;
+    -webkit-overflow-scrolling:touch; max-width:100%; }}
+  div[data-testid="stSegmentedControl"] div:has(> button)::-webkit-scrollbar {{
+    display:none; }}
+  div[data-testid="stSegmentedControl"] button {{
+    flex:1 1 0; min-width:0; white-space:nowrap;
+    overflow:hidden; text-overflow:ellipsis; }}
+  /* Navegação principal: botões no tamanho do rótulo, uma linha. */
+  .st-key-nav_principal div[data-testid="stSegmentedControl"] button {{
+    flex:0 0 auto !important; min-height:44px; padding:8px 16px; }}
+  /* Cabeçalho compacto: uma linha, controles em largura automática. */
+  .st-key-cabecalho_app {{ padding-top:8px; padding-bottom:8px;
+    margin-bottom:12px; }}
+  .st-key-cabecalho_app div[data-testid="stHorizontalBlock"] {{
+    flex-wrap:nowrap !important; gap:8px !important;
+    align-items:center; }}
+  .st-key-cabecalho_app div[data-testid="stColumn"] {{
+    flex:0 1 auto !important; min-width:0 !important;
+    width:auto !important; }}
+  .st-key-cabecalho_app div[data-testid="stHorizontalBlock"]:first-of-type
+    > div[data-testid="stColumn"]:last-child {{ flex:1 1 auto !important; }}
+  .st-key-cabecalho_app .stButton > button {{
+    width:auto; min-height:40px; padding:6px 14px;
+    white-space:nowrap; font-size:.9rem; }}
+  .st-key-cabecalho_app div[data-testid="stToggle"] label {{
+    min-height:40px; white-space:nowrap; font-size:.9rem; }}
+  .st-key-cabecalho_app h1 {{ white-space:nowrap; overflow:hidden;
+    text-overflow:ellipsis; }}
+  @media (max-width:480px) {{
+    .block-container {{ padding-bottom:calc(96px + env(safe-area-inset-bottom)); }}
+    .st-key-nav_principal {{ padding:6px 12px
+      calc(6px + env(safe-area-inset-bottom)); }}
+    .st-key-cabecalho_app [data-testid="stImage"] img {{
+      width:36px !important; height:36px !important; }}
+    .st-key-cabecalho_app h1 {{ font-size:1.05rem !important; }}
+    .st-key-cabecalho_app div[data-testid="stToggle"] label p {{
+      font-size:.8rem; }}
+    div[data-testid="stHorizontalBlock"]
+      > div[data-testid="stColumn"] {{
+      flex:1 1 calc(50% - 6px) !important; min-width:0 !important; }}
+    [class*="st-key-linha_clicavel_"]
+      div[data-testid="stHorizontalBlock"]
+      > div[data-testid="stColumn"]:first-child {{
+      flex:1 1 auto !important; }}
+    [class*="st-key-linha_clicavel_"]
+      div[data-testid="stHorizontalBlock"]
+      > div[data-testid="stColumn"]:last-child {{
+      flex:0 0 48px !important; }} }}
+
+  .avatar-banco svg {{ width:22px; height:22px; display:block; }}
+  .avatar-banco svg path {{ fill:#FFFFFF; }}
+  .avatar-banco.claro svg path {{ fill:#10201D; }}
+
+  /* Seletores reais do Streamlit 1.69: stButtonGroup/radiogroup. */
+  div[data-testid="stButtonGroup"] [role="radiogroup"] {{
+    display:flex !important; flex-wrap:nowrap !important;
+    overflow-x:auto !important; scrollbar-width:none;
+    -webkit-overflow-scrolling:touch; max-width:100%; gap:8px; }}
+  div[data-testid="stButtonGroup"] [role="radiogroup"]::-webkit-scrollbar {{
+    display:none; }}
+  div[data-testid="stButtonGroup"] button {{
+    flex:0 0 auto; min-width:0; min-height:44px; white-space:nowrap;
+    border-radius:999px !important; }}
+  .st-key-nav_principal div[data-testid="stButtonGroup"] button {{
+    flex:0 0 auto !important; padding:8px 16px; }}
+  .st-key-nav_principal {{ max-width:100%; }}
+  .st-key-seletor_periodo div[data-testid="stHorizontalBlock"] {{
+    flex-wrap:nowrap !important; }}
+  .st-key-seletor_periodo div[data-testid="stColumn"] {{
+    flex:1 1 0 !important; min-width:0 !important; }}
+  .st-key-cabecalho_app div[data-testid="stHorizontalBlock"]:first-of-type
+    > div[data-testid="stColumn"]:first-child {{
+    flex:0 0 48px !important; }}
+  .st-key-cabecalho_app div[data-testid="stToggle"] {{
+    flex:0 0 auto; }}
+  .st-key-cabecalho_app div[data-testid="stToggle"] label p {{
+    white-space:nowrap; overflow:visible; }}
+  .st-key-cabecalho_app div[data-testid="stColumn"] {{
+    flex:0 0 auto !important; }}
+  .st-key-cabecalho_app div[data-testid="stToggle"] label {{
+    width:auto !important; max-width:none !important; }}
+  .st-key-cabecalho_app div[data-testid="stToggle"] label p {{
+    max-width:none !important; }}
+  .st-key-cabecalho_titulo, .st-key-cabecalho_controles {{
+    align-items:center !important; gap:12px !important;
+    flex-wrap:nowrap !important; }}
+  /* Botões seguem o tema (escuro não fica branco sobre branco). */
+  .stButton > button, .stDownloadButton > button,
+  div[data-testid="stButtonGroup"] button {{
+    background:var(--superficie) !important;
+    color:var(--texto) !important;
+    border:1px solid var(--borda) !important; }}
+  div[data-testid="stButtonGroup"] button[aria-checked="true"] {{
+    background:var(--primaria) !important; color:#FFFFFF !important;
+    border-color:var(--primaria) !important; }}
+  [class*="st-key-linha_clicavel_"] .stButton > button {{
+    background:transparent !important; border:none !important;
+    color:var(--suave) !important; }}
+  [data-testid="stMetricValue"], [data-testid="stMetricLabel"],
+  [data-testid="stMetricLabel"] p {{ color:var(--texto) !important; }}
+  div[data-baseweb="input"], div[data-baseweb="select"] > div,
+  div[data-baseweb="textarea"] {{
+    background:var(--superficie) !important; }}
+  div[data-baseweb="input"] input, div[data-baseweb="select"] input {{
+    background:transparent !important; }}
   @media (prefers-reduced-motion:reduce) {{
     * {{ transition:none !important; animation:none !important; }} }}
 </style>
@@ -7104,13 +7240,15 @@ def seletor_mes():
     # Histórico importado pode começar anos atrás (ex.: 2025):
     # a faixa acompanha a data atual, sem prender em 2026-2030.
     anos = list(range(hoje.year - 6, hoje.year + 6))
-    col_ano, col_mes = st.columns(2)
-    ano = col_ano.selectbox("Ano", anos, index=anos.index(hoje.year),
-                            key="seletor_ano")
-    mes = col_mes.selectbox(
-        "Mês", list(range(1, 13)),
-        index=hoje.month - 1, key="seletor_mes",
-        format_func=lambda m: MESES_PT[m - 1].capitalize())
+    with st.container(key="seletor_periodo"):
+        col_ano, col_mes = st.columns(2)
+        ano = col_ano.selectbox("Ano", anos,
+                                index=anos.index(hoje.year),
+                                key="seletor_ano")
+        mes = col_mes.selectbox(
+            "Mês", list(range(1, 13)),
+            index=hoje.month - 1, key="seletor_mes",
+            format_func=lambda m: MESES_PT[m - 1].capitalize())
     return ano, mes
 
 
@@ -7179,11 +7317,73 @@ _CORES_AVATAR = ("#CDEBDD", "#D7E6F7", "#F3E2C7", "#EADCF5",
                  "#F7D9D9", "#D9F0EE", "#E8E4C9", "#DCE8D4")
 
 
+
+# Ícones de banco importados localmente (icones-bancos/*.svg):
+# reais do Simple Icons (CC0) onde existem; símbolo simplificado
+# próprio na cor oficial onde não existem. Sem hotlink.
+_ICONES_BANCO = {
+    "NUBANK": ("nubank", "#820AD1"), "NU PAGAMENTOS": ("nubank", "#820AD1"),
+    "ITAU": ("itau", "#EC7000"), "C6": ("c6bank", "#111111"),
+    "RECARGAPAY": ("recargapay", "#00B7A8"),
+    "MERCADO PAGO": ("mercadopago", "#00B1EA"),
+    "BANCO DO BRASIL": ("bancodobrasil", "#0038A8"),
+    "BRADESCO": ("bradesco", "#CC092F"),
+    "SANTANDER": ("santander", "#EC0000"),
+    "CAIXA": ("caixa", "#005CA9"), "INTER": ("inter", "#FF7A00"),
+    "PICPAY": ("picpay", "#11C76F"), "PAGBANK": ("pagseguro", "#FFC801"),
+    "PAGSEGURO": ("pagseguro", "#FFC801"), "NEON": ("neon", "#00E5C0"),
+    "CORA": ("cora", "#FE3E6D"), "MODAL": ("modal", "#111111"),
+    "STONE": ("stone", "#00A868"), "XP": ("xp", "#111111"),
+    "BTG": ("btgpactual", "#0B1F4A"), "SAFRA": ("safra", "#0A2A5E"),
+    "SICREDI": ("sicredi", "#3FA110"), "SICOOB": ("sicoob", "#003641"),
+    "PAN": ("pan", "#00A3E0"), "CITIBANK": ("citibank", "#2557D6"),
+    "CITI": ("citibank", "#2557D6"), "BANRISUL": ("banrisul", "#005CA9"),
+    "ORIGINAL": ("original", "#00A859"), "AGIBANK": ("agibank", "#6C2BD9"),
+    "DIGIO": ("digio", "#0B5A52"), "EFI": ("efi", "#F26D21"),
+    "ASAAS": ("asaas", "#0030B8"),
+}
+_ICONES_CLAROS = {"pagseguro", "neon"}
+_CACHE_ICONE_BANCO = {}
+
+
+def _icone_banco_html(nome):
+    """SVG local do banco conhecido, ou None (fallback inicial)."""
+    normalizado = _normalizar_nome(str(nome or ""))
+    achado = None
+    for chave in sorted(_ICONES_BANCO, key=len, reverse=True):
+        if chave in normalizado:
+            achado = _ICONES_BANCO[chave]
+            break
+    if not achado:
+        return None
+    slug, cor = achado
+    if slug not in _CACHE_ICONE_BANCO:
+        caminho = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "icones-bancos", f"{slug}.svg")
+        try:
+            with open(caminho, encoding="utf-8") as arq:
+                svg = arq.read()
+        except OSError:
+            svg = ""
+        svg = re.sub(r"<title>.*?</title>", "", svg, flags=re.S)
+        _CACHE_ICONE_BANCO[slug] = svg
+    svg = _CACHE_ICONE_BANCO[slug]
+    if not svg:
+        return None
+    classe = "avatar avatar-banco claro" if slug in _ICONES_CLAROS \
+        else "avatar avatar-banco"
+    return (f'<div class="{classe}" style="background:{cor}" '
+            f'aria-hidden="true">{svg}</div>')
+
 def _avatar_html(nome):
     """Círculo discreto com a inicial, cor derivada do nome."""
     texto = str(nome or "").strip()
     if not texto:
         return ""
+    icone = _icone_banco_html(texto)
+    if icone:
+        return icone
     inicial = html.escape(texto[0].upper())
     cor = _CORES_AVATAR[
         sum(texto.lower().encode("utf-8")) % len(_CORES_AVATAR)]
@@ -7606,10 +7806,8 @@ def _painel_ultimos_valores(lancamentos, mostra, prefixo,
     recente = max((str(c.get("quando") or "")
                    for c in dados["individuais"]), default="")
     st.caption(
-        "Saldo mais recente de cada conta. Isto é o valor de "
-        "agora, não a movimentação de um período. "
-        + (f"Sincronização mais recente: "
-           f"{_formatar_quando(recente)}. " if recente else "")
+        (f"Sincronização mais recente: "
+         f"{_formatar_quando(recente)}. " if recente else "")
         + "Toque numa conta para ver os lançamentos dela.")
     chave_estado = f"conta_detalhe_{prefixo}"
     aberta = st.session_state.get(chave_estado)
@@ -13140,25 +13338,19 @@ def main():
     # Cabeçalho compacto fixo no topo (CSS .st-key-cabecalho_app):
     # ícone, título e controles rápidos sempre na sua área.
     with st.container(key="cabecalho_app"):
-        col_icone, col_titulo = st.columns([1, 6])
-        with col_icone:
+        with st.container(horizontal=True,
+                          key="cabecalho_titulo"):
             _mostrar_icone(48)
-        with col_titulo:
             st.title("Minhas Despesas")
-        col_tema, col_ocultar, col_atualizar, col_sair = \
-            st.columns(4)
-        with col_tema:
-            st.toggle("Tema escuro", key="tema_escuro")
-        with col_ocultar:
+        with st.container(horizontal=True,
+                          key="cabecalho_controles"):
+            st.toggle("Escuro", key="tema_escuro")
             st.session_state.setdefault("ocultar_valores", False)
-            st.toggle("Ocultar valores", key="ocultar_valores")
-        with col_atualizar:
-            if st.button("Atualizar dados", key="atualizar_dados",
-                         width="stretch"):
+            st.toggle("Ocultar", key="ocultar_valores")
+            if st.button("Atualizar", key="atualizar_dados"):
                 with st.spinner("Atualizando dados..."):
                     invalidar_cache_dados()
                 st.rerun()
-        with col_sair:
             sair = senha_configurada() and st.button(
                 "Sair", key="logout")
     if sair:

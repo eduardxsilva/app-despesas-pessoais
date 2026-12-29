@@ -125,9 +125,12 @@ for escuro in (False, True):
     ok(f"linha clicável com chevron de 48px: {tema}",
        "st-key-linha_clicavel_" in css
        and "flex:0 0 48px" in css)
+    # UX/UI 28/12: título quebra por palavra (máx. 2 linhas) e o
+    # valor nunca quebra — anywhere no valor era o defeito do print.
     ok(f"nome longo quebra sem esconder o valor: {tema}",
-       "overflow-wrap:anywhere" in css
-       and "text-overflow:ellipsis" not in css)
+       "overflow-wrap:break-word" in css
+       and "-webkit-line-clamp:2" in css
+       and "white-space:nowrap !important" in css)
 
 html_linha = app._html_linha_compacta(
     "<b>Nome</b>", "detalhe <i>x</i>", "- R$ 10,00",
