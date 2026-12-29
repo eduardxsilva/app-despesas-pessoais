@@ -26,6 +26,9 @@ def ok(nome, condicao):
 fonte = open(os.path.join(os.path.dirname(__file__), "..",
                           "app.py"), encoding="utf-8").read()
 
+# Banco isolado via APP_DB_PATH, como na subida do app:
+# tabelas criadas antes de gravar/ler a preferência.
+app.criar_tabelas_locais()
 ok("sem escolha salva, preferência é None",
    app.carregar_tema_preferencia() is None)
 app.gravar_tema_preferencia(True)

@@ -112,8 +112,9 @@ dados2 = app.progressao_meses(1000.0, hoje=HOJE, meses=12,
 jan2 = dados2["meses"][1]
 fev2 = dados2["meses"][2]
 ok("pendente gerado substitui, sem duplicar",
-   # aluguel pendente 05/02 é do salário de janeiro, uma vez só
-   jan2["recorrentes"] == 780.0 and fev2["recorrentes"] == 850.0)
+   # aluguel pendente 05/02 é do salário de janeiro, uma vez só;
+   # fevereiro volta ao cadastro (900 + 100), sem somar o pendente
+   jan2["recorrentes"] == 780.0 and fev2["recorrentes"] == 1000.0)
 ok("pago em outro bolso conta uma vez",
    jan2["saiu_considerado"] == 100.0
    and jan2["resultado"] == 3500.0 - 780.0 - 200.0 - 100.0

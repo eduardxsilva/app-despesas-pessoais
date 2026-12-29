@@ -64,7 +64,10 @@ def _pd():
 # --------------------------------------------------------------------------
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(APP_DIR, "despesas.db")
+# APP_DB_PATH permite banco isolado (testes/ambiente próprio);
+# sem a variável, o padrão continua despesas.db ao lado do app.
+DB_PATH = os.environ.get("APP_DB_PATH") or os.path.join(
+    APP_DIR, "despesas.db")
 ICONE_PATH = os.path.join(APP_DIR, "icone.png")
 
 # Valores pessoais NÃO ficam no código (MED-01 da auditoria): o
