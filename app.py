@@ -7335,7 +7335,7 @@ _CORES_AVATAR = ("#CDEBDD", "#D7E6F7", "#F3E2C7", "#EADCF5",
 _ICONES_BANCO = {
     "NUBANK": ("nubank", "#820AD1"), "NU PAGAMENTOS": ("nubank", "#820AD1"),
     "ITAU": ("itau", "#EC7000"), "C6": ("c6bank", "#111111"),
-    "RECARGAPAY": ("recargapay", "#00B7A8"),
+    "RECARGAPAY": ("recargapay", "#0B2160"),
     "MERCADO PAGO": ("mercadopago", "#00B1EA"),
     "BANCO DO BRASIL": ("bancodobrasil", "#0038A8"),
     "BRADESCO": ("bradesco", "#CC092F"),
