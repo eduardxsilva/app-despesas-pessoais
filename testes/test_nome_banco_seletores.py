@@ -260,9 +260,10 @@ for botao in at.button:
         break
 else:
     raise AssertionError("botão nomear_bancos_reservas ausente")
-ok("clique abre a aba Banco sem exceção",
+ok("clique abre Mais/Bancos sem exceção",
    not at.exception
-   and at.session_state["navegacao_principal"] == "Banco"
+   and at.session_state["navegacao_principal"] == "Mais"
+   and at.session_state["sub_mais"] == "Bancos"
    and ("Nome deste banco" in _texto(at)
         or "Bancos — Open Finance" in _texto(at)
         or any("Nome deste banco" in str(e.label)

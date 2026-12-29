@@ -212,15 +212,14 @@ def abrir(secao, escuro=False, ocultar=False):
 
 
 for escuro in (False, True):
-    for secao in ("Visão", "Planejamento"):
+    for secao in ("Início", "Planejamento"):
         at = abrir(secao, escuro=escuro)
         rotulo = f"{secao} {'escuro' if escuro else 'claro'}"
         texto = "\n".join(textos(at))
         ok(f"sem exceção: {rotulo}", not at.exception)
-        if secao == "Visão":
-            ok(f"bolsos resumidos na Visão: {rotulo}",
-               "Abrir o Planejamento" in texto
-               and "Dois bolsos: adiantamento e salário"
+        if secao == "Início":
+            ok(f"sem bolsos nem atalho no Início: {rotulo}",
+               "Dois bolsos: adiantamento e salário"
                not in texto)
         else:
             ok(f"dois bolsos na tela: {rotulo}",
@@ -240,7 +239,7 @@ for escuro in (False, True):
        < texto.index("Balanço do período projetado")
        < texto.index("Dois bolsos: adiantamento e salário"))
 
-for secao in ("Visão", "Planejamento"):
+for secao in ("Início", "Planejamento"):
     at = abrir(secao, ocultar=True)
     ok(f"ocultar valores não vaza: {secao}",
        not at.exception

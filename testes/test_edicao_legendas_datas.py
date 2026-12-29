@@ -291,17 +291,16 @@ def textos(at):
 
 for escuro in (False, True):
     tema = "escuro" if escuro else "claro"
-    texto_visao = textos(abrir("Visão", escuro))
-    ok(f"painel de últimos valores na Visão ({tema})",
+    texto_visao = textos(abrir("Banco", escuro))
+    ok(f"painel de últimos valores em Mais/Bancos ({tema})",
        "Últimos valores disponíveis" in texto_visao
        and "Sincronização mais recente: 28/12/2026" in texto_visao
        and "RecargaPay · RecargaPay" not in texto_visao
        and "entra no disponível · sincronizado" not in texto_visao)
-    for secao in ("Análise", "Banco"):
+    for secao in ("Análise", "Início"):
         texto = textos(abrir(secao, escuro))
         ok(f"sem painel de últimos valores em {secao} ({tema})",
-           "Últimos valores disponíveis" not in texto
-           and "Ver últimos valores na Visão" in texto)
+           "Últimos valores disponíveis" not in texto)
     texto_lanc = textos(abrir("Lançamentos", escuro))
     ok(f"lançamentos abrem sem erro ({tema})",
        "Novo lançamento" in texto_lanc)
@@ -317,19 +316,18 @@ for escuro in (False, True):
        and "font-weight:600" in css
        and "max-width:72ch" in css
        and "min-height:48px" in css)
-    at_visao = abrir("Visão", escuro)
+    at_visao = abrir("Início", escuro)
     rotulos_visao = [w.label for w in at_visao.text_input] + [
         w.label for w in at_visao.selectbox]
-    ok(f"controles globais na Visão ({tema})",
-       "Pesquisar lançamentos" in rotulos_visao
+    ok(f"seletor de mês no Início, sem busca ({tema})",
+       "Pesquisar lançamentos" not in rotulos_visao
        and "Ano" in rotulos_visao and "Mês" in rotulos_visao)
     for secao in ("Metas", "Reservas", "Dívidas", "Banco", "Dados"):
         at = abrir(secao, escuro)
         rotulos = [w.label for w in at.text_input] + [
             w.label for w in at.selectbox]
-        ok(f"aba dedicada sem controles globais: {secao} ({tema})",
-           "Pesquisar lançamentos" not in rotulos
-           and "Ano" not in rotulos and "Mês" not in rotulos)
+        ok(f"aba dedicada sem busca global: {secao} ({tema})",
+           "Pesquisar lançamentos" not in rotulos)
     at_lanc = abrir("Lançamentos", escuro)
     ok(f"pesquisa mora em Lançamentos ({tema})",
        "Pesquisar lançamentos"
@@ -342,7 +340,7 @@ for escuro in (False, True):
            and "Pesquisar lançamentos"
            not in [w.label for w in at.text_input])
 # estado preservado ao trocar de aba (mesmas chaves)
-at = abrir("Visão")
+at = abrir("Início")
 at.session_state["seletor_ano"] = 2027
 at.session_state["seletor_mes"] = 2
 at.session_state["navegacao_principal"] = "Planejamento"

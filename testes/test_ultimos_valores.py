@@ -199,7 +199,7 @@ def abrir(secao, escuro=False, ocultar=False):
 
 
 for escuro in (False, True):
-    for secao in ("Visão", "Banco", "Análise"):
+    for secao in ("Início", "Banco", "Análise"):
         at = abrir(secao, escuro=escuro)
         rotulo = f"{secao} {'escuro' if escuro else 'claro'}"
         ok(f"sem exceção: {rotulo}", not at.exception)
@@ -207,7 +207,7 @@ for escuro in (False, True):
         # AppTest agrupa por tipo de elemento, sem ordem do
         # documento: a ordem individuais→agregados é garantida
         # pela função pura (testada acima) e pelo código do painel.
-        if secao == "Visão":
+        if secao == "Banco":
             ok(f"individuais e agregados na tela: {rotulo}",
                "Entram no disponível" in texto
                and "Agregados" in texto
@@ -217,9 +217,8 @@ for escuro in (False, True):
             ok(f"saldo mais recente rotulado: {rotulo}",
                "Últimos valores disponíveis" in texto)
         else:
-            ok(f"painel só na Visão, resumo em {rotulo}",
-               "Últimos valores disponíveis" not in texto
-               and "Ver últimos valores na Visão" in texto)
+            ok(f"painel só em Mais/Bancos: {rotulo}",
+               "Últimos valores disponíveis" not in texto)
     at = abrir("Análise", escuro=escuro)
     texto = "\n".join(textos(at))
     ok(f"análise só com movimentação do período "
@@ -227,16 +226,16 @@ for escuro in (False, True):
        "Movimentação no período" in texto
        and "Últimos valores disponíveis" not in texto)
 
-for secao in ("Visão", "Banco", "Análise"):
+for secao in ("Início", "Banco", "Análise"):
     at = abrir(secao, ocultar=True)
     ok(f"ocultar valores não vaza: {secao}",
        not at.exception
        and not [t for t in textos(at) if padrao_valor.search(t)])
 
 # clique numa conta abre o detalhe com lançamentos e voltar
-at = abrir("Visão")
+at = abrir("Banco")
 botoes = [b for b in at.button
-          if str(b.key or "").startswith("ultimos_visao_")]
+          if str(b.key or "").startswith("ultimos_banco_")]
 ok("conta individual é clicável", bool(botoes))
 botoes[0].click().run()
 texto = "\n".join(textos(at))
@@ -245,7 +244,7 @@ ok("clique abre detalhe da conta com lançamentos",
    and "Lançamentos desta conta" in texto
    and "Salário sintético" in texto
    and "Voltar para os últimos valores" in texto
-   and "Ver classificação na seção Banco" in texto)
+   and "Esta conta é" in texto)
 
 # análise com banco específico
 at = abrir("Análise")
@@ -253,10 +252,10 @@ seletores = [s for s in at.selectbox if s.label == "Banco"]
 ok("análise tem seletor de banco", bool(seletores))
 seletores[0].set_value("Banco Beta").run()
 texto = "\n".join(textos(at))
-ok("análise banco específico filtra movimentação, saldo na Visão",
+ok("análise banco específico filtra movimentação, saldo em Bancos",
    not at.exception
    and "Movimentação no período" in texto
-   and "Ver últimos valores na Visão" in texto
+   and "Ver últimos valores" in texto
    and "Últimos valores disponíveis" not in texto)
 
 print(f"\n{TOTAL} verificações OK")

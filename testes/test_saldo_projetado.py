@@ -233,27 +233,29 @@ def abrir(secao, escuro=False, ocultar=False):
 
 
 for escuro in (False, True):
-    at = abrir("Visão", escuro=escuro)
+    at = abrir("Planejamento", escuro=escuro)
     texto = "\n".join(textos(at))
     rotulo = "escuro" if escuro else "claro"
-    ok(f"sem exceção e projetado na Visão: {rotulo}",
+    ok(f"sem exceção e projetado no Planejamento: {rotulo}",
        not at.exception
        and "Saldo projetado por janela de vencimento" in texto
        and "Saldo atual (saldo livre bancário)" in texto
        and "Descontos já aplicados" in texto
        and "Saldo projetado" in texto)
-    at = abrir("Dados", escuro=escuro)
+    at = abrir("Mais", escuro=escuro)
+    at.session_state["sub_mais"] = "Dados"
+    at.run()
     texto = "\n".join(textos(at))
     ok(f"parâmetros editáveis nos Dados: {rotulo}",
        not at.exception
        and "Configuração pessoal" in texto)
 
-at = abrir("Visão", ocultar=True)
+at = abrir("Planejamento", ocultar=True)
 ok("ocultar valores não vaza no projetado",
    not at.exception
    and not [t for t in textos(at) if padrao_valor.search(t)])
 
-at = abrir("Visão")
+at = abrir("Planejamento")
 botoes = [b for b in at.button
           if "descontos já aplicados" in (b.label or "")]
 ok("lista de descontos é clicável", bool(botoes))

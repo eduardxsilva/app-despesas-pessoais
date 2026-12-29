@@ -173,11 +173,11 @@ for escuro in (False, True):
        not at.exception and "Bolso Adiantamento" in texto
        and "comprometido por tipo" in texto
        and "Saldo projetado acumulado" in texto)
-    at = abrir("Visão", escuro)
+    at = abrir("Início", escuro)
     texto = textos(at)
-    ok(f"progressão resumida na Visão ({tema})",
-       "Abrir o Planejamento" in texto
-       and "Projeções de gastos por mês" not in texto)
+    ok(f"sem progressão nem atalho no Início ({tema})",
+       "Projeções de gastos por mês" not in texto
+       and "Abrir o Planejamento" not in texto)
 
 at = abrir("Planejamento", ocultar=True)
 import re  # noqa: E402

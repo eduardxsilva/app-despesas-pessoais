@@ -42,6 +42,7 @@ import urllib.parse
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 # --------------------------------------------------------------------------
 # Constantes e dados iniciais (editáveis no próprio app)
@@ -7094,6 +7095,13 @@ def css_tema(escuro=False):
   .st-key-nav_principal div[data-testid="stButtonGroup"] button {{
     flex:0 0 auto !important; padding:8px 16px; }}
   .st-key-nav_principal {{ max-width:100%; }}
+  /* Aba ativa sempre inteira: a barra rola até ela (JS mínimo em
+     _rolar_nav_para_ativa); scroll-padding dá respiro nas bordas. */
+  .st-key-nav_principal div[data-testid="stButtonGroup"]
+    [role="radiogroup"] {{ scroll-padding-inline:16px; }}
+  @media (max-width:480px) {{
+    .st-key-nav_principal div[data-testid="stButtonGroup"] button {{
+      padding:8px 12px; font-size:.92rem; }} }}
   .st-key-seletor_periodo div[data-testid="stHorizontalBlock"] {{
     flex-wrap:nowrap !important; }}
   .st-key-seletor_periodo div[data-testid="stColumn"] {{
@@ -7473,9 +7481,30 @@ def _painel_preguicoso(rotulo, chave):
     return aberto
 
 
+# Mapa das abas antigas para a navegação de 5 abas:
+# nome -> (aba principal, sub-aba ou None).
+_MAPA_ABAS = {
+    "Visão": ("Início", None), "Início": ("Início", None),
+    "Lançamentos": ("Lançamentos", None),
+    "Análise": ("Análise", None),
+    "Planejamento": ("Planejamento", "Planejamento"),
+    "Metas": ("Planejamento", "Metas"),
+    "Reservas": ("Planejamento", "Reservas"),
+    "Banco": ("Mais", "Bancos"), "Bancos": ("Mais", "Bancos"),
+    "Dívidas": ("Mais", "Dívidas"),
+    "Dados": ("Mais", "Dados"),
+    "Diagnóstico": ("Mais", "Diagnóstico"),
+    "Mais": ("Mais", None)}
+
+
 def _ir_para_aba(nome):
     def _ir():
-        st.session_state["navegacao_principal"] = nome
+        principal, sub = _MAPA_ABAS.get(nome, (nome, None))
+        st.session_state["navegacao_principal"] = principal
+        if sub:
+            chave = ("sub_planejamento" if principal ==
+                     "Planejamento" else "sub_mais")
+            st.session_state[chave] = sub
     return _ir
 
 
@@ -7488,12 +7517,12 @@ def _resumo_uma_linha(texto, rotulo_botao, aba, chave):
 
 def _ir_para_aba_banco():
     """Callback: leva direto para renomear na seção Banco."""
-    st.session_state["navegacao_principal"] = "Banco"
+    _ir_para_aba("Bancos")()
 
 
 def _ir_para_config_entradas():
     """Callback: Dados, já com o editor de configuração aberto."""
-    st.session_state["navegacao_principal"] = "Dados"
+    _ir_para_aba("Dados")()
     st.session_state["editar_config"] = True
 
 
@@ -7552,14 +7581,8 @@ def _aviso_bancos_sem_nome(saldos=None, chave="geral"):
         return False
     linhas = "; ".join(
         texto_md(o["rotulo"]) for o in sem_nome)
-    st.warning(
-        "Banco ainda sem nome: a conexão não trouxe o nome da "
-        f"instituição ({linhas}). Dê o nome uma vez em "
-        "“Nome deste banco”, na seção Banco: ele passa a aparecer "
-        "aqui e em todas as telas, sem ressincronizar. Na "
-        "próxima sincronização, se a instituição vier na API "
-        "(COMPE/nome da conta), o nome entra sozinho.")
-    st.button("Nomear bancos na seção Banco",
+    st.warning(f"Banco ainda sem nome: {linhas}.")
+    st.button("Nomear bancos",
               key=f"nomear_bancos_{chave}",
               on_click=_ir_para_aba_banco, width="stretch")
     return True
@@ -8717,6 +8740,32 @@ def _detalhe_mes_progressao(linha, mostra, incluir_variavel,
             st.rerun()
 
 
+
+def _alertas_inicio(lancamentos, ano, mes, mostra, ja_exibidos=0):
+    """No máximo 2 alertas no Início, só os que exigem ação."""
+    config = carregar_config()
+    alertas = []
+    if config["liquido_padrao"] <= 0 and not config["recorrentes"]:
+        alertas.append(("Configure salário e contas em "
+                        "Mais › Dados.", None))
+    limites = config["categorias"]
+    reservas_a, _o = listar_reservas()
+    dividas_a, _od = listar_dividas()
+    disponivel_a, _rs = saldo_disponivel_bancos()
+    for insight in insights_financeiros(
+            lancamentos, ano, mes, limites, reservas=reservas_a,
+            saldo_total_bancos=disponivel_a, dividas=dividas_a):
+        if insight["tipo"] in ("acima_do_orcamento",
+                               "perto_do_limite", "reservas"):
+            alertas.append((None, insight))
+    vagas = max(0, 2 - ja_exibidos)
+    for texto, insight in alertas[:vagas]:
+        if insight is not None:
+            _cartao_insight(insight)
+        else:
+            st.warning(texto)
+
+
 def aba_visao(lancamentos, ano, mes):
     # Transferência entre contas próprias não é receita nem despesa.
     lancamentos = sem_transferencias_internas(lancamentos)
@@ -8746,10 +8795,7 @@ def aba_visao(lancamentos, ano, mes):
             f"""<div class="{classe}">
                   <div class="rotulo">Saldo livre · disponível menos reservas</div>
                   <div class="valor">{mostra(livre)}</div>
-                  <div class="detalhe">Disponível nos bancos
-                  {mostra(resumo_r['saldo_total'])} − reservado
-                  {mostra(resumo_r['total_reservado'])} = livre
-                  {mostra(livre)}</div>
+                  <div class="detalhe">Disponível {mostra(resumo_r['saldo_total'])} − reservado {mostra(resumo_r['total_reservado'])}</div>
                 </div>""")
         if resumo_r["livre_negativo"]:
             st.error(
@@ -8757,32 +8803,13 @@ def aba_visao(lancamentos, ano, mes):
                 "nos bancos: "
                 f"faltam {mostra(abs(livre))} para cobrir tudo que já "
                 "tem destino. Confira as reservas na seção Reservas.")
-        col1, col2, col3 = st.columns(3)
-        col1.metric("Disponível nos bancos",
-                    mostra(resumo_r["saldo_total"]),
-                    help="Só contas marcadas como saldo disponível "
-                         "na seção Banco.")
-        col2.metric("Reservado (já tem destino)",
-                    mostra(resumo_r["total_reservado"]))
-        col3.metric("Saldo livre", mostra(livre),
-                    help="Disponível nos bancos menos reservas "
-                         "ativas. É este número que pode ser gasto.")
-        _botao_detalhe(col1, "Ver de onde vem o disponível", "disponivel")
-        _botao_detalhe(col2, "Ver de onde vem o reservado", "reservado")
-        _botao_detalhe(col3, "Ver de onde vem o saldo livre", "livre")
-        detalhe_aberto = st.session_state.get("detalhe_dashboard")
-        if detalhe_aberto in ("disponivel", "reservado", "livre"):
+        _botao_detalhe(st, "Ver detalhes", "livre")
+        if st.session_state.get("detalhe_dashboard") == "livre":
             _painel_detalhe_saldo(
-                detalhe_aberto,
+                "livre",
                 composicao_saldo_livre(resumo_saldos, resumo_r),
                 mostra, _formatar_quando(saldos.get("quando")))
         _aviso_bancos_sem_nome(saldos, chave="visao")
-        # Individuais primeiro, agregados depois, sem clicar.
-        _painel_ultimos_valores(lancamentos, mostra, "visao")
-        st.caption("Resultado do mês no orçamento: receitas "
-                   f"{mostra(receitas)} · despesas {mostra(despesas)} "
-                   f"· investido {mostra(investimentos)} · sobra do "
-                   f"mês {mostra(saldo_livre)}.")
     else:
         classe = "cartao-saldo negativo" if saldo_livre < 0 else "cartao-saldo"
         _markdown_html(
@@ -8802,48 +8829,15 @@ def aba_visao(lancamentos, ano, mes):
             st.caption("Sincronize na seção Banco para ver o saldo "
                        "livre: disponível nos bancos menos reservas.")
 
-    if resumo_r["ativas"]:
-        _resumo_uma_linha(
-            f"{len(resumo_r['ativas'])} reserva(s) ativa(s), "
-            f"{mostra(resumo_r['total_reservado'])} fora do "
-            "saldo livre.",
-            "Ver e gerenciar reservas", "Reservas",
-            "visao_ir_reservas")
-
-    if tem_saldos:
-        _painel_saldo_projetado(lancamentos, livre, mostra)
-    _resumo_uma_linha(
-        "Projeções por mês, balanço e os dois bolsos ficam no "
-        "Planejamento.",
-        "Abrir o Planejamento", "Planejamento",
-        "visao_ir_planejamento")
-
-    if receitas > 0:
-        usado = min(max((despesas + investimentos) / receitas, 0.0), 1.0)
-        st.progress(usado, text=f"{usado:.0%} da receita do mês comprometida")
-    else:
-        st.info("Nenhuma receita lançada neste mês. Use o botão abaixo para "
-                "gerar salário, contas recorrentes e Tesouro do mês.")
-
     col1, col2, col3 = st.columns(3)
     col1.metric("Receitas", mostra(receitas))
     col2.metric("Despesas", mostra(despesas))
     col3.metric("Investimento", mostra(investimentos))
-    _botao_detalhe(col1, "Ver de onde vem as receitas", "receitas")
-    _botao_detalhe(col2, "Ver de onde vem as despesas", "despesas")
-    _botao_detalhe(col3, "Ver de onde vem o investimento", "investimento")
-    detalhe_mes = st.session_state.get("detalhe_dashboard")
-    if detalhe_mes in ("receitas", "despesas", "investimento"):
-        _painel_detalhe_mes(detalhe_mes, do_periodo, mostra,
-                            ano, mes)
-
-    if st.button("Gerar lançamentos do mês "
-                 "(salário, recorrentes, Tesouro)",
-                 width="stretch"):
-        criados = gerar_lancamentos_do_mes(ano, mes)
-        flash(f"{criados} lançamento(s) do mês criado(s)." if criados
-              else "Os lançamentos deste mês já existiam, nada duplicado.")
-        st.rerun()
+    _botao_detalhe(st, "Ver detalhes do mês", "mes")
+    if st.session_state.get("detalhe_dashboard") == "mes":
+        for _chave_mes in ("receitas", "despesas", "investimento"):
+            _painel_detalhe_mes(_chave_mes, do_periodo, mostra,
+                                ano, mes)
 
     st.subheader("Vencimentos pendentes")
     hoje = date.today()
@@ -8854,11 +8848,10 @@ def aba_visao(lancamentos, ano, mes):
     if not pendentes:
         st.caption("Nenhuma despesa pendente. Contas vencidas e "
                    "não pagas também apareceriam aqui.")
-    if len(pendentes) > 8:
-        st.caption(f"Mostrando 8 de {len(pendentes)} pendentes, "
-                   "das mais antigas para as próximas.")
+    if len(pendentes) > 5:
+        st.caption(f"Mostrando 5 de {len(pendentes)} pendentes.")
     linhas_pendentes = []
-    for lanc in pendentes[:8]:
+    for lanc in pendentes[:5]:
         data_lanc = date.fromisoformat(str(lanc["data"])[:10])
         dias = (data_lanc - hoje).days
         quando = ("hoje" if dias == 0 else "amanhã" if dias == 1
@@ -8882,30 +8875,9 @@ def aba_visao(lancamentos, ano, mes):
                             "alerta" if dias <= 2 else ""})
     _lista_compacta(linhas_pendentes)
 
-    config = carregar_config()
-    referencias = []
-    if config["adiantamento"] > 0:
-        referencias.append(
-            f"adiantamento de {mostra(config['adiantamento'])}")
-    if config["vr_mensal"] > 0:
-        referencias.append(f"VR de {mostra(config['vr_mensal'])}/mês para "
-                           "alimentação (fora do saldo)")
-    if referencias:
-        st.caption("Referências: " + " · ".join(referencias) + ".")
-    if config["liquido_padrao"] <= 0 and not config["recorrentes"]:
-        st.info("Configure seus valores pessoais na seção Dados "
-                "(salário, contas recorrentes e limites). Eles ficam "
-                "salvos no banco, fora do código.")
-    fim_destinos = date(ano, mes,
-                        calendar.monthrange(ano, mes)[1])
-    inicio_destinos = fim_destinos - timedelta(days=182)
-    _secao_destinos_recorrentes(
-        lancamentos, inicio_destinos, fim_destinos, mostra,
-        "visao", limite=5, drill=False)
-    st.caption("Ranking dos últimos 6 meses até o mês "
-               "selecionado. Na Análise dá para mudar o período "
-               "e ver o ranking completo.")
-    secao_dashboard_extra(lancamentos, ano, mes)
+    _alertas_inicio(lancamentos, ano, mes, mostra,
+                    ja_exibidos=1 if (tem_saldos and
+                    resumo_r["livre_negativo"]) else 0)
 
 
 def _form_editar_lancamento(lanc, nomes_categorias, prefixo):
@@ -9001,6 +8973,16 @@ def _form_editar_lancamento(lanc, nomes_categorias, prefixo):
 
 
 def aba_lancamentos(lancamentos, categorias):
+    _ano_g, _mes_g = _ano_mes_atual()
+    if st.button("Gerar lançamentos do mês "
+                 "(salário, recorrentes, Tesouro)",
+                 key="gerar_lancamentos_mes", width="stretch"):
+        criados = gerar_lancamentos_do_mes(_ano_g, _mes_g)
+        flash(f"{criados} lançamento(s) do mês criado(s)."
+              if criados else
+              "Os lançamentos deste mês já existiam, "
+              "nada duplicado.")
+        st.rerun()
     mostra, _ocultar = _mostra_valor()
     nomes_categorias = [c["nome"] for c in categorias]
     if _painel_preguicoso("Cadastro rápido de despesa",
@@ -9526,11 +9508,9 @@ def _ao_mudar_classificacao(banco, rotulo, conta_hash, chave_widget):
 
 def aba_banco(lancamentos=None):
     st.subheader("Bancos — Open Finance via Pluggy")
-    _resumo_uma_linha(
-        "Os últimos valores de cada conta ficam na Visão. "
-        "Aqui você conecta e classifica as contas.",
-        "Ver últimos valores na Visão", "Visão",
-        "banco_ir_visao_ultimos_topo")
+    _mostra_banco, _oc_banco = _mostra_valor()
+    _painel_ultimos_valores(lancamentos or [], _mostra_banco,
+                            "banco")
     if not pluggy_configurado():
         st.info(
             "A sincronização com os bancos ainda não está configurada. "
@@ -10778,9 +10758,7 @@ def aba_analise(lancamentos, ano, mes):
             "Dados de "
             f"{cobertura[0].strftime('%d/%m/%Y')} a "
             f"{cobertura[1].strftime('%d/%m/%Y')} "
-            f"({len(lancamentos)} lançamento(s)). A análise cobre só "
-            "o período que os dados alcançam; sincronizar mais meses "
-            "amplia o histórico.")
+            f"({len(lancamentos)} lançamento(s)).")
     bancos = sorted({l["banco"] for l in lancamentos if l.get("banco")})
     if bancos:
         rotulos_bancos = rotulos_filtro_bancos(bancos, lancamentos)
@@ -10832,9 +10810,9 @@ def aba_analise(lancamentos, ano, mes):
     # Saldo mais recente tem casa só: a Visão. Aqui fica só a
     # movimentação do período, com atalho de uma linha.
     _resumo_uma_linha(
-        "Saldo mais recente de cada conta: na Visão.",
-        "Ver últimos valores na Visão", "Visão",
-        "analise_ir_visao_ultimos")
+        "Saldo mais recente de cada conta: em Mais › Bancos.",
+        "Ver últimos valores", "Bancos",
+        "analise_ir_bancos_ultimos")
     st.markdown("### Movimentação no período")
     historico = analisar_historico(lancamentos, inicio, fim)
     totais = historico["totais"]
@@ -11041,6 +11019,7 @@ def aba_analise(lancamentos, ano, mes):
             st.rerun()
 
     _secao_regras_categoria(lancamentos)
+    secao_dashboard_extra(lancamentos, ano, mes)
     secao_analise_extra(lancamentos, ano, mes)
 
 
@@ -12211,12 +12190,11 @@ def secao_dashboard_extra(lancamentos, ano, mes):
                 if resumo["orcamento_disponivel"] is not None else "—",
                 help="Soma dos limites por categoria menos as "
                      "despesas do mês. Defina limites no Planejamento.")
-    _botao_detalhe(col1, "Ver de onde vem o economizado", "economizado")
-    _botao_detalhe(col2, "Ver de onde vem a taxa de economia", "taxa_economia")
-    _botao_detalhe(col3, "Ver de onde vem o orçamento disponível", "orcamento")
+    _botao_detalhe(st, "Ver detalhes", "extra")
     detalhe_extra = st.session_state.get("detalhe_dashboard")
-    if detalhe_extra in ("economizado", "taxa_economia",
-                         "orcamento"):
+    for detalhe_extra in (("economizado", "taxa_economia",
+                           "orcamento")
+                          if detalhe_extra == "extra" else ()):
         with st.container(border=True):
             if detalhe_extra == "economizado":
                 st.markdown("### De onde vem o economizado")
@@ -12271,31 +12249,16 @@ def secao_dashboard_extra(lancamentos, ano, mes):
             f"Despesas {resumo['variacao_despesas']:+.0%} vs. mês "
             f"anterior ({mostra(resumo['despesas_mes_anterior'])} → "
             f"{mostra(resumo['despesas'])}).")
-    metas, _origem = listar_metas()
-    if metas:
-        st.subheader("Metas")
-        for meta in metas[:3]:
-            proj = projecao_meta(meta)
-            st.markdown(
-                f"**{texto_md(meta['nome'])}** · "
-                f"{mostra(float(meta['valor_acumulado'] or 0))} de "
-                f"{mostra(float(meta['valor_alvo'] or 0))}")
-            st.progress(proj["progresso"],
-                        text=f"{proj['progresso']:.0%} concluído")
     reservas_dash, _o = listar_reservas()
     dividas_dash, _od = listar_dividas()
     disponivel_dash, _rs = saldo_disponivel_bancos()
     insights = insights_financeiros(
         lancamentos, ano, mes, limites, reservas=reservas_dash,
         saldo_total_bancos=disponivel_dash, dividas=dividas_dash)
-    alertas = [i for i in insights
-               if i["tipo"] in ("acima_do_orcamento", "perto_do_limite",
-                                "reservas")]
-    if alertas:
-        st.subheader("Alertas")
-        for insight in alertas[:3]:
-            _cartao_insight(insight)
-    outros = [i for i in insights if i not in alertas]
+    outros = [i for i in insights
+              if i["tipo"] not in ("acima_do_orcamento",
+                                   "perto_do_limite",
+                                   "reservas")]
     if outros:
         st.subheader("Leitura do mês")
         for insight in outros[:3]:
@@ -12705,22 +12668,13 @@ def secao_planejamento(lancamentos, ano, mes):
     _ocultar_plan = bool(st.session_state.get("ocultar_valores"))
     _mostra_plan = (lambda v: "R$ •••••" if _ocultar_plan
                     else brl(v))
-    if resumo_r["saldo_livre"] is not None:
-        st.info(
-            f"Planejamento pelo saldo livre: disponível nos bancos "
-            f"{_mostra_plan(resumo_r['saldo_total'])} menos reservas "
-            f"{_mostra_plan(resumo_r['total_reservado'])} = "
-            f"{_mostra_plan(resumo_r['saldo_livre'])} livres. O "
-            "dinheiro reservado já tem destino e não entra nas "
-            "contas abaixo.")
-    elif resumo_r["total_reservado"] > 0:
-        st.info(
-            f"Você tem {_mostra_plan(resumo_r['total_reservado'])} "
-            "em reservas ativas. Sincronize os bancos para "
-            "planejar pelo saldo livre (disponível menos reservas).")
     if any(_eh_nome_generico_banco(r.get("banco"))
            for r in reservas_plan):
         _aviso_bancos_sem_nome(chave="planejamento")
+    if resumo_r["saldo_livre"] is not None:
+        _painel_saldo_projetado(lancamentos,
+                                resumo_r["saldo_livre"],
+                                _mostra_plan)
     _painel_progressao(lancamentos, resumo_r["saldo_livre"],
                        _mostra_plan, "planejamento", completo=True,
                        com_balanco=True)
@@ -13299,6 +13253,44 @@ def assistente_primeira_abertura(lancamentos):
             st.rerun()
 
 
+
+def _rolar_nav_para_ativa():
+    """Rola a barra de abas até a ativa ficar inteira e visível.
+
+    CSS sozinho não rola um contêiner até o filho ativo; este JS
+    mínimo (iframe same-origin) só age se a ativa estiver cortada,
+    sem mover a página. Roda a cada rerun e observa o DOM porque
+    o Streamlit redesenha a navegação depois do clique.
+    """
+    components.html(
+        """<script>
+        (function () {
+          var doc = window.parent.document;
+          function rolar() {
+            var nav = doc.querySelector(
+              '.st-key-nav_principal [role="radiogroup"]');
+            if (!nav) return;
+            var ativa = nav.querySelector(
+              'button[aria-checked="true"]');
+            if (!ativa) return;
+            var n = nav.getBoundingClientRect();
+            var a = ativa.getBoundingClientRect();
+            if (a.left < n.left + 4 || a.right > n.right - 4) {
+              ativa.scrollIntoView({block: 'nearest',
+                inline: 'center', behavior: 'auto'});
+            }
+          }
+          rolar();
+          [50, 150, 400, 900].forEach(function (ms) {
+            setTimeout(rolar, ms); });
+          var obs = new MutationObserver(function () { rolar(); });
+          obs.observe(doc.body, {childList: true, subtree: true,
+            attributes: true, attributeFilter: ['aria-checked']});
+          setInterval(rolar, 700);
+        })();
+        </script>""", height=0)
+
+
 def main():
     st.set_page_config(
         page_title="Minhas Despesas",
@@ -13347,21 +13339,12 @@ def main():
             st.title("Minhas Despesas")
         with st.container(horizontal=True,
                           key="cabecalho_controles"):
-            st.toggle("Escuro", key="tema_escuro")
             st.session_state.setdefault("ocultar_valores", False)
             st.toggle("Ocultar", key="ocultar_valores")
             if st.button("Atualizar", key="atualizar_dados"):
                 with st.spinner("Atualizando dados..."):
                     invalidar_cache_dados()
                 st.rerun()
-            sair = senha_configurada() and st.button(
-                "Sair", key="logout")
-    if sair:
-        for chave in ("autenticado", "autenticado_em", "ultima_atividade",
-                      "reautenticado_ate"):
-            st.session_state.pop(chave, None)
-        registrar_auditoria("logout", "")
-        st.rerun()
     if st.session_state.get("flash"):
         mensagem_flash = st.session_state.pop("flash")
         st.success(mensagem_flash)
@@ -13370,41 +13353,39 @@ def main():
     # Segmented control em pílulas, rolagem horizontal no celular
     # e seção ativa óbvia. Só a seção escolhida é renderizada.
     # No mobile, o CSS fixa esta navegação na base da tela.
+    _atual = st.session_state.get("navegacao_principal")
+    if _atual in _MAPA_ABAS and _atual not in (
+            "Início", "Lançamentos", "Análise", "Planejamento",
+            "Mais"):
+        _ir_para_aba(_atual)()
     with st.container(key="nav_principal"):
         secao = st.segmented_control(
             "Seções do aplicativo",
-            ["Visão", "Lançamentos", "Análise", "Planejamento",
-             "Metas", "Reservas", "Dívidas", "Banco", "Dados"],
-            default="Visão", key="navegacao_principal",
-            label_visibility="collapsed") or "Visão"
+            ["Início", "Lançamentos", "Análise", "Planejamento",
+             "Mais"],
+            default="Início", key="navegacao_principal",
+            label_visibility="collapsed") or "Início"
+    with st.container(key="nav_scroll_js"):
+        _rolar_nav_para_ativa()
     # Tela dedicada por aba: Ano/Mês, Atualizar e Pesquisa só na
     # Visão. Aba que usa período tem o seletor compacto dentro
     # dela (mesmas chaves: trocar de aba não perde o mês);
     # pesquisa mora em Lançamentos e na Visão.
     ano, mes = _ano_mes_atual()
     busca_global = str(st.session_state.get("busca_global") or "")
-    if secao == "Visão":
+    if secao == "Início":
         ano, mes = seletor_mes()
         idade = idade_antes
         if idade is not None and idade >= 30:
             st.caption(f"Dados em cache de {int(idade)}s atrás.")
-        busca_global = st.text_input(
-            "Pesquisar lançamentos",
-            key="busca_global",
-            placeholder="Ex.: mercado, pix, aluguel",
-            help="Filtra Visão, Lançamentos, Análise e "
-                 "Planejamento. Banco e Dados sempre trabalham "
-                 "com tudo, para a exportação e a retenção não "
-                 "saírem filtradas sem você perceber.")
     elif secao in ("Análise", "Planejamento"):
-        st.caption("Período desta aba (o mesmo mês da Visão, "
-                   "trocável aqui).")
         ano, mes = seletor_mes()
     elif secao == "Lançamentos":
         busca_global = st.text_input(
             "Pesquisar lançamentos",
             key="busca_global",
-            placeholder="Ex.: mercado, pix, aluguel")
+            placeholder="Ex.: mercado, pix, aluguel",
+            help="Filtra os lançamentos desta aba.")
     lancamentos_completos = lancamentos
     if busca_global.strip():
         termo = _normalizar_nome(busca_global)
@@ -13413,8 +13394,7 @@ def main():
                          f"{l.get('descricao', '')} "
                          f"{l.get('categoria', '')} "
                          f"{l.get('banco') or ''}")]
-        if secao in ("Visão", "Lançamentos", "Análise",
-                     "Planejamento"):
+        if secao == "Lançamentos":
             col_res, col_limpar = st.columns([3, 1])
             col_res.caption(
                 f"{len(filtrados)} de {len(lancamentos)} "
@@ -13424,28 +13404,50 @@ def main():
                 st.session_state["busca_global"] = ""
                 st.rerun()
         lancamentos = filtrados
-    if secao == "Visão":
+    if secao == "Início":
         aba_visao(lancamentos, ano, mes)
     elif secao == "Lançamentos":
         aba_lancamentos(lancamentos, categorias)
     elif secao == "Análise":
         aba_analise(lancamentos, ano, mes)
     elif secao == "Planejamento":
-        secao_planejamento(lancamentos, ano, mes)
+        sub = st.segmented_control(
+            "Planejamento",
+            ["Planejamento", "Metas", "Reservas"],
+            default="Planejamento", key="sub_planejamento",
+            label_visibility="collapsed") or "Planejamento"
+        if sub == "Metas":
+            aba_metas()
+        elif sub == "Reservas":
+            aba_reservas()
+        else:
+            secao_planejamento(lancamentos, ano, mes)
+            st.divider()
+            aba_orcamento(lancamentos, categorias, ano, mes)
+    else:  # Mais
+        sub = st.segmented_control(
+            "Mais",
+            ["Bancos", "Dívidas", "Dados", "Diagnóstico"],
+            default="Bancos", key="sub_mais",
+            label_visibility="collapsed") or "Bancos"
+        if sub == "Dívidas":
+            aba_dividas()
+        elif sub == "Dados":
+            aba_dados(lancamentos_completos)
+        elif sub == "Diagnóstico":
+            secao_diagnostico()
+        else:
+            aba_banco(lancamentos_completos)
         st.divider()
-        aba_orcamento(lancamentos, categorias, ano, mes)
-    elif secao == "Metas":
-        aba_metas()
-    elif secao == "Reservas":
-        aba_reservas()
-    elif secao == "Dívidas":
-        aba_dividas()
-    elif secao == "Banco":
-        aba_banco(lancamentos_completos)
-    else:
-        aba_dados(lancamentos_completos)
-        st.divider()
-        secao_diagnostico()
+        st.toggle("Escuro", key="tema_escuro")
+        if senha_configurada() and st.button("Sair",
+                                             key="logout"):
+            for chave in ("autenticado", "autenticado_em",
+                          "ultima_atividade",
+                          "reautenticado_ate"):
+                st.session_state.pop(chave, None)
+            registrar_auditoria("logout", "")
+            st.rerun()
 
 
 if __name__ == "__main__":

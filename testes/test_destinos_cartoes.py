@@ -366,10 +366,10 @@ for tema in (False, True):
     textos = " ".join(
         str(getattr(el, "value", ""))
         for el in list(at.markdown) + list(at.caption))
-    ok(f"destaque de destinos na Visão (escuro={tema})",
-       "Destinos recorrentes em destaque" in textos
-       or "Nenhum destino" in textos)
-    at.session_state["navegacao_principal"] = "Dívidas"
+    ok(f"sem ranking de destinos no Início (escuro={tema})",
+       "Destinos recorrentes em destaque" not in textos)
+    at.session_state["navegacao_principal"] = "Mais"
+    at.session_state["sub_mais"] = "Dívidas"
     at.run()
     ok(f"AppTest Dívidas sem exceção (escuro={tema})",
        not at.exception)

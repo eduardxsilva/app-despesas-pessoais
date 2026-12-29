@@ -376,32 +376,27 @@ for escuro in (False, True):
        any("Importar desde" in str(w.label)
            for w in at.segmented_control)
        if hasattr(at, "segmented_control") else True)
-    at = _rodar("Visão", escuro)
+    at = _rodar("Início", escuro)
     texto = _texto(at)
     ok(f"cartões com valores que fecham ({rotulo_tema})",
        "1.300,00" in texto and "750,00" in texto
        and "550,00" in texto)
-    at = _clicar(at, "detalhe_btn_disponivel")
+    at = _clicar(at, "detalhe_btn_livre")
     texto = _texto(at)
-    ok(f"clicar Disponível mostra composição ({rotulo_tema})",
-       "De onde vem o disponível" in texto
+    ok(f"Ver detalhes mostra composição ({rotulo_tema})",
+       "De onde vem o saldo livre" in texto
        and "Fatura / limite garantido" in texto
        and "300,00" in texto and "200,00" in texto
        and "cheque especial" in texto.lower())
-    at = _clicar(at, "detalhe_btn_reservado")
-    texto = _texto(at)
-    ok(f"clicar Reservado mostra reservas ({rotulo_tema})",
-       "De onde vem o reservado" in texto
-       and "Aluguel fictício" in texto and "750,00" in texto)
-    at = _clicar(at, "detalhe_btn_livre")
-    texto = _texto(at)
+    ok(f"detalhe mostra reservas ({rotulo_tema})",
+       "Aluguel fictício" in texto and "750,00" in texto)
     ok(f"clicar Saldo livre mostra a conta ({rotulo_tema})",
        "De onde vem o saldo livre" in texto
        and "disponível − reservado = livre" in texto
        and "550,00" in texto)
 
 # ocultar valores cobre o detalhamento
-at = _rodar("Visão")
+at = _rodar("Início")
 at.session_state["ocultar_valores"] = True
 at.run()
 at = _clicar(at, "detalhe_btn_livre")

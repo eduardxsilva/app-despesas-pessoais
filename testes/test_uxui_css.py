@@ -27,6 +27,8 @@ for escuro in (False, True):
     ok(f"{tema}: respiro fim de página mobile", "144px + env(safe-area-inset-bottom)" in css and "64px + env(safe-area-inset-bottom)" in css and "104px + env(safe-area-inset-bottom)" in css)
     ok(f"{tema}: título de conta 2 linhas", "-webkit-line-clamp:2" in css)
 fonte = open(os.path.join(RAIZ, "app.py"), encoding="utf-8").read()
+ok("aba ativa rola para dentro da barra", "_rolar_nav_para_ativa" in fonte and "scrollIntoView" in fonte and "setInterval(rolar, 700)" in fonte)
+ok("scroll-padding da navegação", "scroll-padding-inline:16px" in fonte)
 ok("descrição longa removida", "Isto é o valor de" not in fonte)
 
 # Ícones de banco importados localmente
