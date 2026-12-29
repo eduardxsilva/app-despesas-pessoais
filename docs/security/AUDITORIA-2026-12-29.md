@@ -91,7 +91,7 @@ resíduos/condições documentados.
 | PUB-LOW-02 | Componente passkey aceitava `postMessage` de qualquer janela | Só aceita mensagem da janela pai | ASVS (frontend), MASVS-PLATFORM |
 | PUB-LOW-03 | Upload sem teto no servidor (só no parser), padrão da plataforma muito maior que CSV/backup | `maxUploadSize = 5` em `.streamlit/config.toml` | ASVS (arquivos), API Top 10 (consumo de recursos) |
 | PUB-LOW-04 | `SUPABASE_JWT` valia 1 ano | Validade de 90 dias + rotação documentada | API Top 10 (autenticação), SP 800-63-4 |
-| PUB-LOW-05 | Sem CI, Dependabot ou `SECURITY.md`: correção de dependência dependia de memória | Workflow de testes + `pip-audit`, Dependabot semanal, `SECURITY.md` na raiz | SSDF (PS/PW/RV), CSF, CIS |
+| PUB-LOW-05 | Sem CI, Dependabot ou `SECURITY.md`: correção de dependência dependia de memória | Dependabot semanal e `SECURITY.md` publicados; workflow de CI preparado, mas a publicação foi recusada pela permissão da integração do GitHub (403 em `.github/workflows/`); ativar exige o mantenedor adicionar o arquivo pela interface do GitHub ou conceder a permissão de workflows — até lá, testes + `pip-audit` rodam localmente e o Dependabot semanal está ativo | SSDF (PS/PW/RV), CSF, CIS |
 | PUB-LOW-06 | `.gitignore` sem padrões de chave/certificado/credencial JSON | Padrões adicionados | SSDF (PS), ASVS (configuração) |
 
 ### Resíduos e condições (não corrigíveis só em código)
@@ -110,14 +110,15 @@ resíduos/condições documentados.
   desenho). Condição de uso, sem controle técnico.
 - **`pillow 13.0.0` CVE-2026-137940** sem correção publicada e sem
   alcance neste aplicativo (sem processamento de imagem do
-  usuário). Revisar a cada atualização; CI ignora só esse ID.
+  usuário). Revisar a cada atualização; o workflow preparado
+  ignora só esse ID.
 - **Auditoria mínima e best-effort**: só data/ação/contagem, cópia
   no Supabase quando a tabela existe, listagem local. Não prova
   ausência de acesso; registros dos provedores mandam.
 - **Attestation `none`** na passkey e **sem declaração de AAL**:
   aceitável para uso pessoal, declarado.
 - **Transitivas flutuam no deploy** (`requirements.txt` com 3
-  diretas pinadas; lock é referência e base do `pip-audit` no CI).
+  diretas pinadas; lock é referência e base do `pip-audit`).
 
 ## Condições para quem instala
 

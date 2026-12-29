@@ -30,7 +30,7 @@ simulado: ferramenta indisponível é declarada como limitação.
 | --- | --- |
 | Suítes antes das correções | 30/30 verdes, 1.028 verificações |
 | Suítes depois das correções | 31/31 verdes, 1.054 verificações (inclui a suíte nova de segurança pública, 26 verificações) |
-| `pip-audit` (`requirements.txt` e lock) | 1 vulnerabilidade conhecida: `pillow 13.0.0`, CVE-2026-137940 (ImageMath/TIFF), **sem correção publicada** na data; não alcançável neste aplicativo (nenhuma imagem do usuário é processada, só o ícone local; sem upload de imagem). CI ignora só esse ID e revisa a cada atualização |
+| `pip-audit` (`requirements.txt` e lock) | 1 vulnerabilidade conhecida: `pillow 13.0.0`, CVE-2026-137940 (ImageMath/TIFF), **sem correção publicada** na data; não alcançável neste aplicativo (nenhuma imagem do usuário é processada, só o ícone local; sem upload de imagem). o workflow de CI preparado ignora só esse ID (publicação pendente, ver auditoria) |
 | Varredura de dados pessoais | Zero nome/variantes, e-mails, URLs pessoais, telefone, segredo ou PAN/CVV. Únicos CPF/CNPJ formatados: sequenciais fictícios de teste de mascaramento (`123.456.789-09`, `12.345.678/0001-90`). "Pan" é o nome do banco, não número de cartão |
 | QA AppTest da tela fail-closed | Sem secrets: só título, erro de configuração e instrução; zero inputs, zero botões, zero dado. Com hash válido: tela de senha normal nos temas claro e escuro, sem exceção |
 | Responsividade/temas | Suítes existentes de responsividade, layout, tema lembrado e estilo verdes (larguras e temas cobertos por teste; captura visual em aparelho real não foi feita nesta auditoria) |
@@ -61,8 +61,12 @@ simulado: ferramenta indisponível é declarada como limitação.
 - **Burp, ZAP, Semgrep, Snyk e MobSF não estavam disponíveis** no
   ambiente e não foram executados nem simulados. MobSF não se
   aplica (sem binário móvel). SAST dedicado e DAST ficam como
-  trabalho futuro do mantenedor; o CI novo roda testes +
-  `pip-audit` a cada push/PR e semanalmente.
+  trabalho futuro do mantenedor. O workflow de CI (testes +
+  `pip-audit` a cada push/PR e semanalmente) foi preparado, mas a
+  publicação foi recusada pela permissão da integração do GitHub
+  (403 em `.github/workflows/`): ativar exige o mantenedor
+  adicionar o arquivo pela interface do GitHub ou conceder a
+  permissão de workflows. O Dependabot semanal foi publicado.
 - Nenhum teste contra Supabase/Pluggy/Streamlit reais: integrações
   foram revisadas por código e mock. Comportamento de cookie,
   passkey e compartilhamento na hospedagem real depende do deploy

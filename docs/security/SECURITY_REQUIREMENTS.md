@@ -45,12 +45,12 @@ invasão, sem login e sem dados reais, por desenho do escopo.
 | Backup AES-256-GCM + PBKDF2, envelope validado, restauração sem duplicar | Criptografia, arquivos, dados | CRYPTO, STORAGE | — | PW, RC.RP | — |
 | HTTPS fixo, `SameSite=Lax; Secure`, XSRF/CORS do Streamlit, erro sem detalhe, sem telemetria | Comunicação, frontend, configuração | NETWORK, PLATFORM, PRIVACY | Security Misconfiguration | PW, PR.DS | — |
 | Secrets fora do código, `.gitignore`, exemplo sem valor real, varredura de dados pessoais | Configuração, dados | STORAGE, PRIVACY | Security Misconfiguration, Inventory | PS, PR.DS | — |
-| Dependências pinadas, lock, CI com testes + `pip-audit`, Dependabot | Configuração, arquitetura | CODE | Inventory | PS, PW, RV; ID.RA, PR.IP | — |
+| Dependências pinadas, lock, `pip-audit`, Dependabot (CI preparado, ativação pendente) | Configuração, arquitetura | CODE | Inventory | PS, PW, RV; ID.RA, PR.IP | — |
 | `SECURITY.md`, plano de incidente, rotação programada | Logging/erro, arquitetura | PRIVACY | — | RV, RS/RC | — |
 
 ISO 27002/CIS como leitura complementar dos mesmos controles:
 gestão de identidade e acesso (contas da cadeia com 2FA), gestão
-de vulnerabilidades técnicas (CI/Dependabot/atualização da cópia),
+de vulnerabilidades técnicas (Dependabot/atualização da cópia),
 backup, logging mínimo, proteção contra código malicioso via
 validação de entrada e relação com fornecedores (termos dos
 provedores gratuitos). Nenhum dos dois é declarado implantado

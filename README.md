@@ -202,8 +202,10 @@ Checklist de quem instala (condições da auditoria de 2026-12-29):
 5. Backup criptografado mensal, com a senha do backup guardada em
    lugar separado, e restauração testada de tempos em tempos.
 6. Atualizar a sua cópia quando houver release/correção de
-   segurança e acompanhar as dependências (o repositório tem CI com
-   testes + `pip-audit` e Dependabot semanal; a sua cópia só recebe
+   segurança e acompanhar as dependências (Dependabot semanal no
+   repositório; workflow de CI com testes + `pip-audit` preparado
+   e pendente de ativação pelo mantenedor — ver
+   `docs/security/AUDITORIA-2026-12-29.md`; a sua cópia só recebe
    a correção quando você atualiza e republica).
 
 - Senha própria com hash PBKDF2, bloqueio progressivo, sessão com
