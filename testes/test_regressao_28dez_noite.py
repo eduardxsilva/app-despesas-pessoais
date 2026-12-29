@@ -118,6 +118,15 @@ for lanc in LANC:
     app.inserir_lancamento(
         lanc["data"], lanc["tipo"], lanc["categoria"],
         lanc["descricao"], lanc["valor"], recorrente=1, pago=1)
+# Sem saldo bancário o painel de progressão mostra só o aviso
+# de sincronizar e nenhum mês clicável: saldo fictício para o
+# detalhe dos dois painéis existir na tela.
+from datetime import datetime  # noqa: E402
+app.salvar_saldos_bancos([{
+    "indice": 0, "banco": "Banco Alfa", "banco_original": "",
+    "item_hash": "a" * 16, "saldo_total": 2500.0,
+    "saldos": [["Conta ····1111", 2500.0, "1" * 16, "BANK"]]}],
+    quando=datetime(2026, 12, 28, 17, 5))
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
 CAMINHO = os.path.join(os.path.dirname(__file__), "..", "app.py")

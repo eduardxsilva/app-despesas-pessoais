@@ -189,7 +189,18 @@ for escuro in (False, True):
        len(botoes) == 4
        and "Projeção completa de 12 meses e balanço"
        in [b.label for b in at.button])
-    botoes[2].click().run()
+    # O resumo começa no mês atual: fevereiro/2027 é o índice
+    # calculado da data real, janeiro é o anterior. Detalhe de
+    # fevereiro completo, sem a seção de reservado — a reserva
+    # com uso em 05/02 é declarada no ciclo de janeiro, cujo
+    # salário paga o começo de fevereiro (dados acima).
+    hoje_real = date.today()
+    indice_fev = ((2027 - hoje_real.year) * 12
+                  + (2 - hoje_real.month))
+    assert 1 <= indice_fev < len(botoes), (
+        "fevereiro/2027 fora do resumo de 4 meses; "
+        "atualize as datas sintéticas deste teste")
+    botoes[indice_fev].click().run()
     texto = textos(at)
     ok(f"detalhe do mês completo ({tema})",
        not at.exception
@@ -199,10 +210,19 @@ for escuro in (False, True):
        and "Balanço" in texto
        and "Gastos por categoria" in texto
        and "Lançamentos reais do mês" in texto
-       and "Reservado, fora do cálculo" in texto
+       and "Reservado, fora do cálculo" not in texto
        and "Sobra do mês" in texto
        and "Voltar para as projeções por mês"
        in [b.label for b in at.button])
+    botoes = [b for b in at.button
+              if str(b.key or "").startswith(
+                  "prog_planejamento_resumo_")]
+    botoes[indice_fev - 1].click().run()
+    texto = textos(at)
+    ok(f"reservado declarado no ciclo de janeiro ({tema})",
+       not at.exception
+       and "Reservado, fora do cálculo" in texto
+       and "Reserva sintética" in texto)
 
 at = abrir(ocultar=True)
 ok("ocultar valores não vaza no Planejamento",

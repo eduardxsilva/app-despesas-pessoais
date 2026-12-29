@@ -8924,54 +8924,79 @@ def _css_tema_bruto(escuro=False):
   /* Navegação: 5 células iguais; ativo é quadrado de cantos
      arredondados que preenche a célula com respiro interno,
      acompanhando ícone e rótulo, sem cobrir vizinhos. */
+  .st-key-nav_principal {{ background:transparent !important;
+    border-top:none !important; backdrop-filter:none !important;
+    -webkit-backdrop-filter:none !important; }}
   .st-key-nav_principal div[data-testid="stButtonGroup"]
     [role="radiogroup"] {{ display:grid !important;
     grid-template-columns:.8fr 1.25fr .9fr 1.35fr .7fr !important;
+    background:#2B2F33 !important;
     border-radius:24px !important; padding:6px !important;
-    gap:4px !important; width:100%; box-sizing:border-box; }}
+    gap:4px !important; width:100%; box-sizing:border-box;
+    box-shadow:0 8px 24px rgba(0,0,0,.28); }}
   .st-key-nav_principal div[data-testid="stButtonGroup"] button {{
+    background:transparent !important; color:#FFFFFF !important;
+    border:none !important;
     border-radius:16px !important; width:100% !important;
     min-width:0 !important; padding:6px 2px !important;
+    align-items:center !important; justify-content:center !important;
+    box-shadow:none !important;
     box-sizing:border-box; overflow:hidden; }}
   .st-key-nav_principal div[data-testid="stButtonGroup"]
-    button[aria-checked="true"] {{ border-radius:16px !important; }}
+    button::before {{ width:22px !important; height:22px !important;
+    color:#FFFFFF; }}
+  .st-key-nav_principal div[data-testid="stButtonGroup"]
+    button[aria-checked="true"] {{ background:#5A6068 !important;
+    color:#FFFFFF !important; border:none !important;
+    border-radius:16px !important; }}
   .st-key-nav_principal div[data-testid="stButtonGroup"] button p {{
+    color:#FFFFFF !important; text-align:center !important;
     font-size:clamp(.58rem, 2.9vw, .8rem) !important;
     line-height:1.15 !important; white-space:nowrap !important;
     overflow:visible !important; text-overflow:clip !important;
     letter-spacing:-.01em; }}
-  /* Segmentados internos no mesmo estilo, sempre visíveis:
-     trilho com borda, inativo legível, ativo destacado. */
+  /* Segmentados no estilo da barra de navegação (ordem do
+     dono 29/12): nada de pílulas separadas — um trilho escuro
+     único arredondado contendo todos os itens, ativo em
+     quadrado cinza de cantos arredondados adaptado ao tamanho
+     do item, inativos sem caixa própria, texto branco
+     legível nos dois temas. Quando não cabe, o trilho rola
+     na horizontal sem truncar rótulo. */
   div[data-testid="stButtonGroup"]:not(.st-key-nav_principal *)
     [role="radiogroup"],
   div[data-testid="stSegmentedControl"] > div {{
-    background:var(--trilho) !important;
-    border:1px solid var(--borda) !important;
-    border-radius:999px !important; padding:4px !important;
+    background:#2B2F33 !important;
+    border:none !important;
+    border-radius:20px !important; padding:5px !important;
     gap:4px !important; box-sizing:border-box;
+    box-shadow:0 8px 24px rgba(0,0,0,.28);
     overflow-x:auto !important; scrollbar-width:none;
     max-width:100%; }}
   div[data-testid="stButtonGroup"] button,
   div[data-testid="stSegmentedControl"] button {{
     background:transparent !important;
-    color:var(--texto) !important;
-    border:1px solid transparent !important;
-    border-radius:999px !important; min-height:44px !important;
-    padding:8px clamp(10px, 3.5vw, 18px) !important;
+    color:#FFFFFF !important;
+    border:none !important;
+    border-radius:14px !important; min-height:44px !important;
+    padding:8px clamp(7px, 2.2vw, 14px) !important;
+    font-size:clamp(.8rem, 3.6vw, .92rem) !important;
     font-weight:650 !important; box-shadow:none !important;
-    flex:0 0 auto !important; width:auto !important; }}
+    align-items:center !important; justify-content:center !important;
+    flex:1 0 auto !important; width:auto !important; }}
   div[data-testid="stButtonGroup"] button[aria-checked="true"],
   div[data-testid="stButtonGroup"] button[aria-pressed="true"],
   div[data-testid="stSegmentedControl"]
     button[aria-checked="true"],
   div[data-testid="stSegmentedControl"]
     button[aria-pressed="true"] {{
-    background:var(--primaria) !important;
-    border-color:var(--primaria) !important;
+    background:#5A6068 !important;
+    border:none !important;
+    border-radius:14px !important;
     color:#FFFFFF !important; }}
   div[data-testid="stButtonGroup"] button p,
   div[data-testid="stSegmentedControl"] button p {{
-    color:inherit !important; white-space:nowrap !important; }}
+    color:inherit !important; text-align:center !important;
+    white-space:nowrap !important; }}
   /* Campos, seletores e busca visíveis nos dois temas:
      fundo, borda, texto e placeholder com contraste AA. */
   div[data-testid="stTextInputRootElement"],

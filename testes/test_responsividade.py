@@ -42,9 +42,10 @@ for escuro in (False, True):
     ok(f"rótulo da navegação fluido até 320px: {tema}",
        "clamp(.58rem, 2.9vw, .8rem)" in css
        and "@media (max-width:360px)" in css)
-    ok(f"segmentados visíveis com ativo destacado: {tema}",
-       "background:var(--trilho)" in css
-       and "background:var(--primaria)" in css)
+    ok(f"segmentados em trilho escuro, ativo cinza: {tema}",
+       "background:#2B2F33 !important" in css
+       and "background:#5A6068 !important" in css
+       and "border-radius:14px !important" in css)
     ok(f"placeholder legível nos campos: {tema}",
        "input::placeholder" in css
        and "color:var(--suave)" in css)
