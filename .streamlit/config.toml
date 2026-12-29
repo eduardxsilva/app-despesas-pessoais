@@ -7,6 +7,9 @@ font = "sans serif"
 
 [server]
 headless = true
+# Uploads do app são CSV (1 MB) e backup (5 MB): teto no
+# servidor, não só no parser (auditoria 2026-12-29).
+maxUploadSize = 5
 enableXsrfProtection = true
 enableCORS = true
 

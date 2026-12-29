@@ -349,6 +349,9 @@ for tema in (False, True):
         os.path.join(os.path.dirname(os.path.dirname(
             os.path.abspath(__file__))), "app.py"),
         default_timeout=60)
+    # Fail-closed: credencial fictícia + sessão autenticada.
+    at.secrets["APP_PASSWORD_HASH"] = "pbkdf2-sha256$100000$c2FsLWZpY3RpY2lvLTEyMw==$LCcODJhKM/P7EQU3wCt1q6MQXoTPJhccy2k8snC4Sc0="
+    at.session_state["autenticado"] = True
     at.session_state["tema_escuro"] = tema
     at.run()
     ok(f"AppTest Visão sem exceção (escuro={tema})",

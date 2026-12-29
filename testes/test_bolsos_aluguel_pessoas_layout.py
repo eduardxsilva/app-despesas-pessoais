@@ -197,6 +197,9 @@ def textos(at):
 def abrir(secao):
     at = AppTest.from_file(os.path.join(copia, "app.py"),
                            default_timeout=60)
+    # Fail-closed: credencial fictícia + sessão autenticada.
+    at.secrets["APP_PASSWORD_HASH"] = "pbkdf2-sha256$100000$c2FsLWZpY3RpY2lvLTEyMw==$LCcODJhKM/P7EQU3wCt1q6MQXoTPJhccy2k8snC4Sc0="
+    at.session_state["autenticado"] = True
     at.session_state["navegacao_principal"] = secao
     at.run()
     return at

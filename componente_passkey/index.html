@@ -50,6 +50,9 @@ function preparar(opcoes, acao) {
   return o;
 }
 window.addEventListener("message", (evento) => {
+  // Só a janela pai (o app) manda renderizar: mensagem de outra
+  // janela/iframe embutido é ignorada.
+  if (evento.source !== window.parent) return;
   if (!evento.data || evento.data.type !== "streamlit:render") return;
   args = evento.data.args || {};
   document.getElementById("btn").textContent =

@@ -1,6 +1,7 @@
 # Plano de incidente — App Minhas Despesas (1 página)
 
-Guarde este plano fora do app. Em suspeita, aja na ordem: **conter,
+Guarde este plano fora do app. Versão expandida em
+[`security/INCIDENT_RESPONSE.md`](security/INCIDENT_RESPONSE.md). Em suspeita, aja na ordem: **conter,
 revogar, rotacionar, restaurar, registrar**. Nada aqui movimenta
 dinheiro: a integração bancária é somente leitura.
 
@@ -59,7 +60,8 @@ dinheiro: a integração bancária é somente leitura.
 
 - `clientSecret` da Pluggy: tem validade definida pelo provedor — rotacionar
   antes, no Passport, e atualizar os secrets.
-- `SUPABASE_JWT` (papel restrito): vale 1 ano da geração.
+- `SUPABASE_JWT` (papel restrito): vale 90 dias da geração;
+  gere outro antes de vencer (`gerar_jwt_supabase.py`).
 - Senha do app e chave do Supabase: rotacionar em suspeita e ao
   trocar de aparelho principal.
 - Backup criptografado: mensal; restauração testada a cada

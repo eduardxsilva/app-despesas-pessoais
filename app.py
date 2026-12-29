@@ -11,9 +11,10 @@ Persistência:
 - Com SUPABASE_URL e SUPABASE_KEY em st.secrets: os lançamentos vão para
   a tabela "lancamentos" do Supabase (REST), que é permanente.
   Recorrentes/categorias são recriadas a partir dos valores iniciais.
-- APP_PASSWORD_HASH em st.secrets (recomendado) ou APP_PASSWORD
-  (compatibilidade): exige senha para abrir o app. Gere o hash com
-  gerar_hash.py e nunca guarde a senha em si.
+- APP_PASSWORD_HASH em st.secrets (obrigatório) ou APP_PASSWORD
+  com 16+ caracteres (compatibilidade): sem credencial válida o
+  app não abre (fail-closed) e mostra só a tela de configuração.
+  Gere o hash com gerar_hash.py e nunca guarde a senha em si.
 - Valores pessoais (salário, recorrentes, limites, pontuais, dívidas
   iniciais) NÃO vivem no código: vêm da configuração pessoal salva no
   banco (tabela configuracao/meta) ou do secret CONFIG_PESSOAL_JSON.
@@ -242,7 +243,7 @@ def validar_divida(credor, valor_original, valor_atual, data_negativacao,
                    origem_chave=None, banco="", conta="",
                    tipo_automatica="", oculta=0, atualizado_em=None):
     """Valida e normaliza uma dívida. Levanta ValueError se inválida."""
-    credor = _texto_seguro(credor, 80)
+    credor = mascarar_documentos(_texto_seguro(credor, 80))
     if not credor:
         raise ValueError("credor vazio")
     if status not in STATUS_DIVIDA:
@@ -279,7 +280,7 @@ def validar_divida(credor, valor_original, valor_atual, data_negativacao,
         "origem": origem,
         "origem_chave": (_texto_seguro(origem_chave, 160).lower()
                          or None),
-        "banco": _texto_seguro(banco, 60),
+        "banco": mascarar_documentos(_texto_seguro(banco, 60)),
         "conta": mascarar_documentos(_texto_seguro(conta, 80)),
         "tipo_automatica": tipo_automatica,
         "oculta": 1 if int(oculta or 0) else 0,
@@ -1055,7 +1056,8 @@ def validar_config(bruta):
         for rec in itens:
             if not isinstance(rec, dict):
                 raise ValueError(chave)
-            nome = _texto_seguro(rec.get("nome"), 80)
+            nome = mascarar_documentos(
+                _texto_seguro(rec.get("nome"), 80))
             try:
                 dia = int(rec.get("dia") or 0)
             except (TypeError, ValueError):
@@ -1372,11 +1374,14 @@ def inserir_lancamento(data_iso, tipo, categoria, descricao, valor,
     if origem_id:
         registro["origem_id"] = _texto_seguro(origem_id, 200)
     if banco:
-        registro["banco"] = _texto_seguro(banco, 60)
+        registro["banco"] = mascarar_documentos(
+            _texto_seguro(banco, 60))
     if conta:
-        # Conta já vem mascarada da sincronização (máx. últimos 4
-        # dígitos); aqui só limita tamanho e remove controle.
-        registro["conta"] = _texto_seguro(conta, 80)
+        # Conta vem como nome + máx. últimos 4 dígitos; mascara
+        # de novo aqui (defesa em profundidade): número longo no
+        # nome da conta nunca é gravado em claro.
+        registro["conta"] = mascarar_documentos(
+            _texto_seguro(conta, 80))
     if transferencia_interna:
         registro["transferencia_interna"] = 1
     if transferencia_grupo:
@@ -2518,10 +2523,11 @@ def atualizar_lancamento_importado(lanc_id, descricao, categoria,
     """Atualiza descrição/categoria automática de um lançamento já
     importado. Categoria ajustada manualmente nunca é tocada
     (quem chama confere categoria_manual)."""
-    corpo = {"descricao": _texto_seguro(descricao, TEXTO_MAXIMO),
+    corpo = {"descricao": mascarar_documentos(
+                 _texto_seguro(descricao, TEXTO_MAXIMO)),
              "categoria": _texto_seguro(categoria, 60),
-             "banco": _texto_seguro(banco, 60),
-             "conta": _texto_seguro(conta, 80)}
+             "banco": mascarar_documentos(_texto_seguro(banco, 60)),
+             "conta": mascarar_documentos(_texto_seguro(conta, 80))}
     if USA_SUPABASE:
         try:
             _supabase_request(
@@ -2577,7 +2583,8 @@ def _nome_instituicao(buscar, api_key, item_id, contas=None,
 def _rotulo_conta(conta):
     """Nome da conta + no máximo os últimos 4 dígitos do número."""
     numero = re.sub(r"\D", "", str(conta.get("number") or ""))
-    rotulo = _texto_seguro(conta.get("name") or "Conta", 60)
+    rotulo = mascarar_documentos(
+        _texto_seguro(conta.get("name") or "Conta", 60))
     if numero:
         rotulo += f" ····{numero[-4:]}"
     return rotulo
@@ -6602,9 +6609,13 @@ def saldo_projetado(saldo_livre, hoje=None, config=None,
 # --------------------------------------------------------------------------
 # Senha do app: hash forte, bloqueio progressivo, sessão com expiração
 # --------------------------------------------------------------------------
-# APP_PASSWORD_HASH (recomendado): pbkdf2-sha256$iteracoes$salt$hash
+# APP_PASSWORD_HASH (obrigatório): pbkdf2-sha256$iteracoes$salt$hash
 # em base64, gerado por gerar_hash.py. A senha em si nunca fica nos
-# secrets (LOW-01). APP_PASSWORD continua aceito por compatibilidade.
+# secrets (LOW-01). APP_PASSWORD com 16+ caracteres continua aceito
+# por compatibilidade. Sem credencial válida (ausente, hash
+# malformado ou senha legada curta), o app NÃO abre: fail-closed,
+# para uma cópia publicada pública por engano não expor os dados
+# na primeira abertura (auditoria 2026-12-29, PUB-HIGH-01).
 # PBKDF2-HMAC-SHA256 com 600 mil iterações segue a recomendação atual
 # da OWASP para PBKDF2; Argon2id exigiria dependência extra só para
 # isto, desproporcional num app de usuário único.
@@ -6648,17 +6659,48 @@ def _verificar_hash_senha(senha, guardado):
     return hmac.compare_digest(derivado, esperado)
 
 
+SENHA_MINIMA_CARACTERES = 16
+
+
+def _hash_senha_valido(guardado):
+    """Formato do hash conferido sem verificar senha: algoritmo,
+    iterações na faixa, salt de 16+ bytes e derivado de 32 bytes.
+    Hash malformado (ex.: exemplo do secrets.toml.example colado
+    sem preencher) não é credencial: o app fica fechado."""
+    try:
+        algoritmo, iteracoes, salt_b64, hash_b64 = \
+            str(guardado).split("$")
+        if algoritmo != "pbkdf2-sha256":
+            return False
+        if not (100_000 <= int(iteracoes) <= 5_000_000):
+            return False
+        salt = base64.b64decode(salt_b64, validate=True)
+        derivado = base64.b64decode(hash_b64, validate=True)
+    except (ValueError, TypeError):
+        return False
+    return len(salt) >= 16 and len(derivado) == 32
+
+
 def estado_senha_app():
-    """hash / ambas / texto_claro / sem_senha, sem expor valor."""
-    tem_hash = bool(_secret("APP_PASSWORD_HASH"))
-    tem_claro = bool(_secret("APP_PASSWORD"))
-    if tem_hash and tem_claro:
-        return "ambas"
-    if tem_hash:
-        return "hash"
-    if tem_claro:
+    """hash / ambas / texto_claro / texto_claro_curto /
+    hash_invalido / sem_senha, sem expor valor."""
+    guardado = _secret("APP_PASSWORD_HASH")
+    claro = _secret("APP_PASSWORD")
+    if guardado:
+        if not _hash_senha_valido(guardado):
+            return "hash_invalido"
+        return "ambas" if claro else "hash"
+    if claro:
+        if len(str(claro)) < SENHA_MINIMA_CARACTERES:
+            return "texto_claro_curto"
         return "texto_claro"
     return "sem_senha"
+
+
+def credencial_app_valida():
+    """True só com hash válido ou senha legada longa o bastante.
+    É a condição para o app abrir (fail-closed)."""
+    return estado_senha_app() in ("hash", "ambas", "texto_claro")
 
 
 def linha_hash_senha_atual():
@@ -6746,8 +6788,10 @@ def _b64url_codificar(bruto):
     return base64.urlsafe_b64encode(bruto).decode("ascii").rstrip("=")
 
 
-def _b64url_decodificar(texto):
+def _b64url_decodificar(texto, maximo=200_000):
     texto = str(texto or "")
+    if len(texto) > maximo:
+        raise ValueError("base64url grande demais")
     if not re.fullmatch(r"[A-Za-z0-9_-]*", texto):
         raise ValueError("base64url inválido")
     return base64.urlsafe_b64decode(
@@ -7174,11 +7218,13 @@ def passkeys_revogar_todas(agora=None):
         pass
 
 
-def _cbor_decodificar(dados, pos=0):
+def _cbor_decodificar(dados, pos=0, profundidade=0):
     """CBOR mínimo (o subconjunto do attestationObject):
-    inteiros, bytes, texto, lista, mapa, bool/null."""
-    if pos >= len(dados):
-        raise ValueError("cbor truncado")
+    inteiros, bytes, texto, lista, mapa, bool/null.
+    Profundidade e tamanhos limitados: attestation malformado
+    ou aninhado demais é recusado, nunca derruba o processo."""
+    if profundidade > 16 or pos >= len(dados):
+        raise ValueError("cbor inválido")
     inicial = dados[pos]
     pos += 1
     maior, menor = inicial >> 5, inicial & 0x1F
@@ -7201,22 +7247,31 @@ def _cbor_decodificar(dados, pos=0):
         return argumento, pos
     if maior == 1:
         return -1 - argumento, pos
+    if maior in (2, 3) and pos + argumento > len(dados):
+        raise ValueError("cbor truncado")
     if maior == 2:
         return dados[pos:pos + argumento], pos + argumento
     if maior == 3:
         return (dados[pos:pos + argumento].decode("utf-8"),
                 pos + argumento)
     if maior == 4:
+        if argumento > 10_000:
+            raise ValueError("cbor grande demais")
         itens = []
         for _ in range(argumento):
-            item, pos = _cbor_decodificar(dados, pos)
+            item, pos = _cbor_decodificar(
+                dados, pos, profundidade + 1)
             itens.append(item)
         return itens, pos
     if maior == 5:
+        if argumento > 10_000:
+            raise ValueError("cbor grande demais")
         mapa = {}
         for _ in range(argumento):
-            chave, pos = _cbor_decodificar(dados, pos)
-            valor, pos = _cbor_decodificar(dados, pos)
+            chave, pos = _cbor_decodificar(
+                dados, pos, profundidade + 1)
+            valor, pos = _cbor_decodificar(
+                dados, pos, profundidade + 1)
             mapa[chave] = valor
         return mapa, pos
     if maior == 7:
@@ -7279,7 +7334,11 @@ def passkey_verificar_cadastro(resposta, desafio_b64, origem, rp_id,
         raise ValueError("resposta do aparelho inválida") from erro
     _conferir_client_data(client_data, "webauthn.create",
                           desafio_b64, origem)
-    objeto, _ = _cbor_decodificar(attestation)
+    try:
+        objeto, _ = _cbor_decodificar(attestation)
+    except (ValueError, IndexError, RecursionError,
+            UnicodeDecodeError) as erro:
+        raise ValueError("resposta do aparelho inválida") from erro
     if not isinstance(objeto, dict) or objeto.get("fmt") != "none":
         raise ValueError("formato de attestation não aceito")
     auth_data = objeto.get("authData") or b""
@@ -7290,7 +7349,11 @@ def passkey_verificar_cadastro(resposta, desafio_b64, origem, rp_id,
     id_bruto = resto[18:18 + tamanho_id]
     if _b64url_codificar(id_bruto) != credential_id:
         raise ValueError("credential_id não confere")
-    cose, _ = _cbor_decodificar(resto, 18 + tamanho_id)
+    try:
+        cose, _ = _cbor_decodificar(resto, 18 + tamanho_id)
+    except (ValueError, IndexError, RecursionError,
+            UnicodeDecodeError) as erro:
+        raise ValueError("resposta do aparelho inválida") from erro
     if (not isinstance(cose, dict) or cose.get(1) != 2
             or cose.get(3) != -7 or cose.get(-1) != 1
             or len(cose.get(-2) or b"") != 32
@@ -9150,7 +9213,13 @@ def _sair(revogar=True):
                   "ultima_atividade", "reautenticado_ate",
                   "sessao_persistente_seletor",
                   "sessao_persistente_reconferir",
-                  "desafio_passkey"):
+                  "desafio_passkey",
+                  # Nada sensível sobrevive ao sair/expirar na
+                  # mesma sessão do navegador: cache de dados,
+                  # computações, backup pronto e linha de hash.
+                  "_cache_dados", "_memo_computacoes",
+                  "_fingerprints", "backup_pronto",
+                  "linha_hash_senha", "flash"):
         st.session_state.pop(chave, None)
     st.session_state["_cookie_sessao_pendente"] = ""
 
@@ -9161,8 +9230,42 @@ def exigir_senha():
     por passkey. Sessão comum expira por inatividade (30min) e
     teto de 12h; sessão mantida vale até o token expirar ou ser
     revogado, e ação sensível continua pedindo a senha."""
-    if not senha_configurada():
-        return True
+    if not credencial_app_valida():
+        # Fail-closed (PUB-HIGH-01): sem credencial válida não há
+        # dado, ação nem sincronização — só a instrução de
+        # configuração. Vale mesmo com o app privado: a senha é
+        # a segunda camada e a primeira abertura não pode ser
+        # aberta por padrão numa cópia pública.
+        st.session_state["_cookie_sessao_pendente"] = ""
+        _renderizar_cookie_sessao()
+        _mostrar_icone(96)
+        st.title("Minhas Despesas")
+        estado = estado_senha_app()
+        if estado == "hash_invalido":
+            st.error(
+                "O APP_PASSWORD_HASH nos secrets está malformado "
+                "(exemplo não preenchido ou valor cortado). Gere "
+                "um hash novo com gerar_hash.py, cole a linha "
+                "inteira nos secrets e reinicie o aplicativo.")
+        elif estado == "texto_claro_curto":
+            st.error(
+                "A senha em APP_PASSWORD é curta demais (mínimo "
+                "de 16 caracteres). Gere uma senha longa e única, "
+                "crie o hash com gerar_hash.py, cole "
+                "APP_PASSWORD_HASH nos secrets, apague "
+                "APP_PASSWORD e reinicie o aplicativo.")
+        else:
+            st.error(
+                "Este aplicativo ainda não tem senha configurada "
+                "e por isso não abre. Gere o hash com "
+                "gerar_hash.py, cole APP_PASSWORD_HASH nos "
+                "secrets da hospedagem e reinicie o aplicativo. "
+                "Mantenha também o aplicativo privado, só você "
+                "como visualizador.")
+        st.caption(
+            "Nenhum dado é mostrado ou alterado nesta tela. "
+            "Passo a passo no README, seção Instalação.")
+        return False
     agora = time.time()
     if st.session_state.get("autenticado"):
         seletor = st.session_state.get(
@@ -9289,14 +9392,15 @@ def exigir_reautenticacao(acao, sufixo=""):
     """Reautenticação para ação sensível (exportar, apagar em massa,
     excluir dívida, purgar lixeira). Vale por 5 minutos.
 
-    Sem senha configurada não há o que conferir: libera com aviso,
-    porque a proteção é só o app privado (HIGH-01 continua aberto).
+    Sem credencial válida a ação fica bloqueada (fail-closed,
+    PUB-HIGH-01): a tela principal já não abre nesse estado, e
+    esta função não libera por outro caminho.
     """
-    if not senha_configurada():
-        st.caption("Sem senha do app configurada, esta ação não pede "
-                   "reautenticação. Configure APP_PASSWORD_HASH nos "
-                   "secrets para fechar essa camada.")
-        return True
+    if not credencial_app_valida():
+        st.caption("Sem credencial válida configurada, esta ação "
+                   "fica bloqueada. Configure APP_PASSWORD_HASH "
+                   "nos secrets (gerar_hash.py) e reinicie.")
+        return False
     if time.time() < st.session_state.get("reautenticado_ate", 0):
         return True
     st.caption(f"Confirme sua senha para: {acao}.")
@@ -12312,8 +12416,13 @@ def aba_dados(lancamentos):
                 on_click=lambda: registrar_auditoria(
                     "csv_exportado", f"lancamentos={len(lancamentos)}"))
 
-        arquivo = st.file_uploader("Importar CSV (mesmo formato da exportação)",
-                                   type=["csv"])
+        # Importar é escrita em massa: mesma reautenticação da
+        # exportação/restauração (PUB-MED-03).
+        arquivo = None
+        if exigir_reautenticacao("importar CSV"):
+            arquivo = st.file_uploader(
+                "Importar CSV (mesmo formato da exportação)",
+                type=["csv"])
         if arquivo is not None and st.button("Importar agora", type="primary",
                                              width="stretch"):
             bruto = arquivo.getvalue()
@@ -12603,9 +12712,10 @@ def aba_dados(lancamentos):
                         "em si não aparece aqui.")
                     st.code(linha_hash, language="toml")
         else:
-            st.warning("Sem senha do app. A proteção é só o app privado no "
-                       "Streamlit Cloud. Configure APP_PASSWORD_HASH nos "
-                       "secrets para uma segunda camada.")
+            st.warning("Credencial do app ausente ou inválida: o "
+                       "aplicativo não abre nesse estado "
+                       "(fail-closed). Configure APP_PASSWORD_HASH "
+                       "válido nos secrets (gerar_hash.py).")
         if USA_SUPABASE and SUPABASE_JWT:
             st.success("Banco com papel restrito (menor privilégio ativo).")
         elif USA_SUPABASE:
@@ -13977,7 +14087,7 @@ def relatorio_mensal(lancamentos, ano, mes, limites=None):
 
 def validar_meta(nome, valor_alvo, valor_acumulado=0.0,
                  contribuicao_mensal=0.0, prazo=None):
-    nome = _texto_seguro(nome, 80)
+    nome = mascarar_documentos(_texto_seguro(nome, 80))
     if not nome:
         raise ValueError("dê um nome à meta")
     alvo = _valor_opcional(valor_alvo)

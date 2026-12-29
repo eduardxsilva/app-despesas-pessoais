@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Gera o JWT do papel restrito app_despesas (menor privilégio).
 
-Pré-requisito: executar SUPABASE-MENOR-PRIVILEGIO.sql no SQL Editor
+Pré-requisito: executar docs/supabase-menor-privilegio.sql no SQL Editor
 do Supabase. Depois, no seu computador:
 
     python gerar_jwt_supabase.py
@@ -12,7 +12,8 @@ SUPABASE_JWT do Streamlit. Com ele, SUPABASE_KEY passa a ser a chave
 publishable/anon e a chave secreta ampla (service_role/sb_secret)
 pode sair dos secrets do app.
 
-O token vale 1 ano por padrão; gere outro antes de vencer. Quem tem
+O token vale 90 dias por padrão; gere outro antes de vencer
+(credencial de vida curta, rotação programada). Quem tem
 este token só alcança as tabelas do app, via políticas RLS do papel
 app_despesas — sem DDL e sem acesso ao resto do projeto.
 Só biblioteca padrão; o JWT secret não sai da sua máquina.
@@ -31,7 +32,7 @@ def _b64url(dados):
     return base64.urlsafe_b64encode(dados).rstrip(b"=").decode("ascii")
 
 
-def gerar_jwt(jwt_secret, papel="app_despesas", validade_dias=365):
+def gerar_jwt(jwt_secret, papel="app_despesas", validade_dias=90):
     agora = int(time.time())
     cabecalho = {"alg": "HS256", "typ": "JWT"}
     corpo = {"role": papel, "aud": "authenticated",

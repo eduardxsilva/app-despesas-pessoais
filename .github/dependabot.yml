@@ -1,0 +1,13 @@
+# Atualizações de dependências e de actions, semanais.
+# Quem instala deve acompanhar as releases e atualizar a própria
+# cópia: dependência velha é risco de quem mantém a instalação.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

@@ -2,6 +2,9 @@
 
 Aplicativo de uso pessoal, um único usuário por instalação. Este
 documento resume as camadas de proteção e o que depende de você.
+Detalhe completo (arquitetura, ameaças, requisitos, autenticação,
+dados, incidente, testes e auditoria de 2026-12-29) em
+[`security/`](security/).
 
 ## Camadas
 
@@ -9,8 +12,10 @@ documento resume as camadas de proteção e o que depende de você.
    visualizador. Não há isolamento entre usuários: nunca adicione
    outro visualizador.
 2. **Senha própria do aplicativo** (`APP_PASSWORD_HASH`, PBKDF2),
-   com bloqueio progressivo após tentativas, sessão com expiração e
-   reautenticação para exportar, restaurar e apagar em massa.
+   obrigatória: sem credencial válida o aplicativo não abre
+   (fail-closed). Bloqueio progressivo após tentativas, sessão com
+   expiração e reautenticação para exportar, importar, restaurar e
+   apagar em massa.
 3. **Banco de dados com RLS ligado** e sem políticas públicas: só o
    servidor do aplicativo lê e grava. Opção de menor privilégio com
    papel restrito e `SUPABASE_JWT` em
@@ -29,8 +34,11 @@ documento resume as camadas de proteção e o que depende de você.
 ## O que só você faz
 
 - Ativar 2FA em GitHub, Streamlit, Supabase e Pluggy.
-- Usar senha forte e única no aplicativo; gerar o hash com
-  `gerar_hash.py` em vez de guardar a senha em texto.
+- Usar senha forte e única no aplicativo (16+ caracteres); gerar o
+  hash com `gerar_hash.py` em vez de guardar a senha em texto.
+- Atualizar a sua cópia quando houver correção de segurança e
+  acompanhar dependências (CI + Dependabot no repositório); a
+  correção só chega à sua instalação quando você republica.
 - Conferir de tempos em tempos que o aplicativo continua privado e
   que nenhum colaborador novo entrou no repositório.
 - Rotacionar as credenciais da Pluggy antes do vencimento e a chave

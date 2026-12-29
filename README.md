@@ -8,9 +8,13 @@ nenhum dado vem pré-carregado e a primeira abertura é zerada, com um
 assistente de configuração.
 
 > **Aviso importante:** este é um aplicativo de uso pessoal, de um
-> único usuário. Não há isolamento entre usuários. Mantenha o
-> repositório e o aplicativo **privados**, só você como visualizador,
-> e configure a senha do aplicativo. Nunca compartilhe seus secrets.
+> único usuário. Não há isolamento entre usuários: um segundo
+> visualizador enxerga e altera tudo. Mantenha o aplicativo
+> **privado**, só você como visualizador, e configure a senha do
+> aplicativo (`APP_PASSWORD_HASH`) — sem credencial válida ele
+> **não abre** (fail-closed), mesmo público por engano. Nunca
+> compartilhe seus secrets. Checklist completa em
+> [`docs/security/`](docs/security/).
 
 ## O que ele faz
 
@@ -94,10 +98,15 @@ precisa ficar privado no Streamlit Cloud (passo 4).
    pública (`anon`/`sb_publishable_`) sozinha neste aplicativo e
    nunca compartilhe a chave secreta.
 
-Opcional, recomendado para menor privilégio: execute
-[`docs/supabase-menor-privilegio.sql`](docs/supabase-menor-privilegio.sql),
-gere um token com `gerar_jwt_supabase.py` e use a chave publicável
-junto do `SUPABASE_JWT`, em vez da chave secreta ampla.
+**Recomendado (menor privilégio):** depois que o aplicativo abrir
+com a chave secreta, execute
+[`docs/supabase-menor-privilegio.sql`](docs/supabase-menor-privilegio.sql)
+(cobre todas as tabelas atuais), gere um token com
+`gerar_jwt_supabase.py` (validade de 90 dias; gere outro antes de
+vencer) e use a chave publicável junto do `SUPABASE_JWT`, em vez
+da chave secreta ampla — que ignora o RLS e alcança o projeto
+inteiro se vazar. Confira que lançamentos e dívidas carregam e só
+então retire a chave ampla dos secrets.
 
 ### 3. Bancos via Pluggy/MeuPluggy (opcional)
 
@@ -127,7 +136,7 @@ leitura de saldos e transações.
 
 | Secret | Obrigatório | Onde obter |
 | --- | --- | --- |
-| `APP_PASSWORD_HASH` | Recomendado | Gere com `python gerar_hash.py` e cole o hash. Alternativa legada: `APP_PASSWORD` em texto, menos segura. |
+| `APP_PASSWORD_HASH` | **Obrigatório** | Gere com `python gerar_hash.py` (senha de 16+ caracteres, única) e cole o hash. Sem ele — ou com hash malformado — o aplicativo não abre. Alternativa legada: `APP_PASSWORD` em texto com 16+ caracteres, menos segura; migre e apague. |
 | `SUPABASE_URL` | Para dados permanentes | Supabase → Settings → API → Project URL. |
 | `SUPABASE_KEY` | Para dados permanentes | Supabase → Settings → API → chave secreta (ou publicável, se usar `SUPABASE_JWT`). |
 | `SUPABASE_JWT` | Opcional | Gerado por `gerar_jwt_supabase.py` após o SQL de menor privilégio. |
@@ -137,8 +146,10 @@ leitura de saldos e transações.
 | `CONFIG_PESSOAL_JSON` | Não | Migração opcional da configuração; o normal é configurar pela tela. |
 
 Sem Supabase, os dados ficam num banco local temporário da sessão e
-se perdem ao reiniciar. Sem senha, a única proteção é o aplicativo
-privado. Configure os dois.
+se perdem ao reiniciar. Sem credencial válida o aplicativo não abre
+(fail-closed): configure a senha **antes** de conectar bancos.
+`CONFIG_PESSOAL_JSON` é só migração: depois de salvar a configuração
+pela tela, apague esse secret.
 
 ### 5. Atalho no celular (iPhone e Android)
 
@@ -177,10 +188,27 @@ conecte os bancos na seção Banco ou lance manualmente.
 
 ## Segurança e privacidade
 
-- Repositório e aplicativo privados, visualizador único: não há
-  isolamento entre usuários.
+Checklist de quem instala (condições da auditoria de 2026-12-29):
+
+1. `APP_PASSWORD_HASH` válido nos secrets antes da primeira
+   abertura com dados; senha longa, única, guardada no seu
+   gerenciador de senhas.
+2. Aplicativo **privado** no Streamlit Cloud, só você como
+   visualizador — nunca adicione outra pessoa.
+3. **2FA ativado** em GitHub, Streamlit, Supabase e Pluggy.
+4. Menor privilégio no Supabase (passo 2) e rotação do
+   `SUPABASE_JWT` a cada 90 dias; credenciais da Pluggy rotacionadas
+   antes do vencimento e consentimentos revogados quando não usar.
+5. Backup criptografado mensal, com a senha do backup guardada em
+   lugar separado, e restauração testada de tempos em tempos.
+6. Atualizar a sua cópia quando houver release/correção de
+   segurança e acompanhar as dependências (o repositório tem CI com
+   testes + `pip-audit` e Dependabot semanal; a sua cópia só recebe
+   a correção quando você atualiza e republica).
+
 - Senha própria com hash PBKDF2, bloqueio progressivo, sessão com
-  expiração e reautenticação para exportar/apagar.
+  expiração e reautenticação para exportar, importar, restaurar e
+  apagar.
 - RLS ligado sem políticas públicas; só o servidor do aplicativo,
   com a chave secreta ou papel restrito, lê e grava.
 - Secrets só no Streamlit Cloud, nunca no código, em prints ou em
@@ -188,8 +216,11 @@ conecte os bancos na seção Banco ou lance manualmente.
   troque a senha.
 - Backup criptografado (AES-256-GCM) na seção Dados; guarde o arquivo
   e a senha do backup em lugares separados.
-- Detalhes em [`docs/seguranca.md`](docs/seguranca.md) e
-  [`docs/plano-de-incidente.md`](docs/plano-de-incidente.md).
+- Detalhes em [`docs/seguranca.md`](docs/seguranca.md),
+  [`docs/plano-de-incidente.md`](docs/plano-de-incidente.md) e
+  [`docs/security/`](docs/security/) (arquitetura, ameaças,
+  requisitos, autenticação, proteção de dados, incidente, testes e
+  a auditoria de 2026-12-29).
 
 ## Limitações honestas
 
@@ -261,8 +292,14 @@ tablet e desktop), não ao modelo do aparelho.
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
+python gerar_hash.py   # cole a linha em .streamlit/secrets.toml
 streamlit run app.py
 ```
+
+Sem `APP_PASSWORD_HASH` válido no `.streamlit/secrets.toml` local
+(arquivo ignorado pelo Git, nunca commite), o aplicativo mostra só
+a tela de configuração — é o comportamento fail-closed, também no
+desenvolvimento.
 
 Testes (dados fictícios, sem rede):
 

@@ -191,6 +191,14 @@ def textos(at):
 def abrir(secao, escuro=False, ocultar=False):
     at = AppTest.from_file(os.path.join(copia, "app.py"),
                            default_timeout=60)
+    # Fail-closed: credencial fictícia + sessão autenticada.
+    at.secrets["APP_PASSWORD_HASH"] = "pbkdf2-sha256$100000$c2FsLWZpY3RpY2lvLTEyMw==$LCcODJhKM/P7EQU3wCt1q6MQXoTPJhccy2k8snC4Sc0="
+    # at.secrets substitui o secrets.toml da cópia: repetir a
+    # Pluggy fictícia para a seção Banco renderizar igual.
+    at.secrets["PLUGGY_CLIENT_ID"] = "sintetico"
+    at.secrets["PLUGGY_CLIENT_SECRET"] = "sintetico"
+    at.secrets["PLUGGY_ITEM_IDS"] = "item-sintetico-1,item-sintetico-2"
+    at.session_state["autenticado"] = True
     at.session_state["tema_escuro"] = escuro
     at.session_state["ocultar_valores"] = ocultar
     at.session_state["navegacao_principal"] = secao

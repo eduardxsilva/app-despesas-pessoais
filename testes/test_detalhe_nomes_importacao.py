@@ -342,6 +342,9 @@ os.environ["DESPESAS_TESTE_PASTA"] = os.path.dirname(
 
 def _rodar(secao, escuro=False):
     at = AppTest.from_string(CODIGO_APP, default_timeout=60)
+    # Fail-closed: credencial fictícia + sessão autenticada.
+    at.secrets["APP_PASSWORD_HASH"] = "pbkdf2-sha256$100000$c2FsLWZpY3RpY2lvLTEyMw==$LCcODJhKM/P7EQU3wCt1q6MQXoTPJhccy2k8snC4Sc0="
+    at.session_state["autenticado"] = True
     at.session_state["navegacao_principal"] = secao
     at.session_state["tema_escuro"] = escuro
     at.run()
