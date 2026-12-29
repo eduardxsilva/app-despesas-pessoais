@@ -33,11 +33,18 @@ def ok(nome, condicao):
 
 fonte = open(os.path.join(os.path.dirname(__file__), "..",
                           "app.py"), encoding="utf-8").read()
-trecho = fonte.split('st.subheader("Vencimentos pendentes")')[1]
+trecho = fonte.split('st.subheader("Próximos vencimentos")')[1]
 trecho = trecho.split("_alertas_inicio")[0]
-ok("vencimentos sem linha clicável nem botão",
-   "_linha_clicavel" not in trecho and "st.button" not in trecho
+ok("título novo e nenhum título antigo",
+   "Vencimentos pendentes" not in fonte)
+ok("itens sem linha clicável (só o botão Ver todos)",
+   "_linha_clicavel" not in trecho
+   and trecho.count("st.button") == 1
    and "vencimento_" not in trecho)
+ok("expansível Ver todos / Ver menos com contador coerente",
+   '"Ver menos"' in trecho and "Ver todos (" in trecho
+   and "exibidos_venc" in trecho
+   and "vencimentos_todos" in trecho)
 ok("vencimentos em lista compacta estática com data e valor",
    "_lista_compacta(linhas_venc)" in trecho
    and '"detalhe"' in trecho and '"valor"' in trecho)

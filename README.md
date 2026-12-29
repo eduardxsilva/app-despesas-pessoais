@@ -140,13 +140,36 @@ Sem Supabase, os dados ficam num banco local temporário da sessão e
 se perdem ao reiniciar. Sem senha, a única proteção é o aplicativo
 privado. Configure os dois.
 
-### 5. Atalho no celular
+### 5. Atalho no celular (iPhone e Android)
+
+O aplicativo é web e responsivo: o layout se adapta
+automaticamente à largura da tela do aparelho (celulares de
+320 a 430px, tablet e desktop), sem configuração. O tema
+escuro escolhido fica lembrado ao sair e voltar.
 
 - **iPhone (Safari):** abra o endereço do seu aplicativo →
   Compartilhar → **Adicionar à Tela de Início** → nomeie
-  "Despesas".
-- **Android (Chrome):** abra o endereço → menu → **Adicionar à tela
-  inicial** (ou Instalar aplicativo, se aparecer).
+  "Despesas". Ele abre pelo ícone, em tela cheia.
+- **Android (Chrome):** abra o endereço do seu aplicativo →
+  menu **⋮** → **Adicionar à tela inicial** (ou **Instalar
+  aplicativo**, se o Chrome oferecer essa opção) → confirme o
+  nome "Despesas" e **Adicionar**. O ícone aparece na tela
+  inicial e abre o aplicativo direto, em tela cheia quando o
+  Chrome permite. Se abrir dentro do navegador, feche a aba e
+  abra pelo ícone novo; se o menu não mostrar a opção, atualize
+  o Chrome e tente de novo pelo endereço HTTPS do aplicativo.
+
+No Android, o desbloqueio por digital ou rosto funciona pela
+mesma passkey do Face ID no iPhone (WebAuthn): cadastre em
+Mais → Dados → Segurança, depois de entrar com a senha. Exige
+HTTPS e o domínio real do seu deploy; trocar de domínio pede
+cadastro novo. O "manter conectado" tem a limitação descrita
+em Limitações honestas, igual nos dois sistemas.
+
+É um aplicativo web instalável pela tela inicial, não um
+aplicativo de Play Store. Publicar na loja seria um passo
+futuro opcional (empacotar como TWA, com conta de
+desenvolvedor paga); nada disso é necessário para usar.
 
 Na primeira abertura, o assistente pede salário líquido,
 adiantamento, dias dos bolsos e uma conta fixa inicial. Depois,
@@ -223,6 +246,15 @@ conecte os bancos na seção Banco ou lance manualmente.
 - **Aplicativo lento ao clicar:** a primeira leitura após acordar é a
   mais lenta; depois os dados ficam em cache de sessão com idade
   declarada e botão "Atualizar dados".
+
+## Fonte e responsividade
+
+A fonte é a nativa do aparelho (SF no iPhone, Roboto no
+Android, Segoe UI no Windows), com números tabulares nos
+valores: legível em tela pequena, diacríticos do português
+corretos e zero download ou rastreio de fonte externa. O
+layout responde à largura da tela (320–430px de celular,
+tablet e desktop), não ao modelo do aparelho.
 
 ## Desenvolvimento
 

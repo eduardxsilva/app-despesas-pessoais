@@ -44,12 +44,14 @@ for escuro in (False, True):
     tema = "escuro" if escuro else "claro"
     ok(f"CSS sem @import externo: {tema}",
        "@import" not in css and "fonts.googleapis" not in css)
-    ok(f"CSS minificado abaixo de 47 KB: {tema}",
-       len(css) < 47000)
+    # Teto subiu de 47 para 53 KB em 29/12: camada de
+    # responsividade/segmentados/fonte nativa.
+    ok(f"CSS minificado abaixo de 53 KB: {tema}",
+       len(css) < 53000)
     ok(f"CSS sem comentários nem indentação: {tema}",
        "/*" not in css and "\n  " not in css)
     ok(f"fonte do sistema primeiro: {tema}",
-       "font-family:-apple-system" in css)
+       "font-family:system-ui" in css)
 ok("CSS cacheado por tema (mesmo objeto)",
    app.css_tema(False) is app.css_tema(False))
 

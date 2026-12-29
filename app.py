@@ -8880,33 +8880,6 @@ def _css_tema_bruto(escuro=False):
   .st-key-cabecalho_app {{ z-index:var(--z-cabecalho); }}
   .st-key-nav_principal {{ z-index:var(--z-nav); }}
 
-  /* ===== Estilo dos botões 29/12 (referência do dono) =====
-     Barra inferior escura arredondada, ícones brancos
-     centralizados, ativo em pílula cinza preenchendo a altura;
-     rótulos mantidos e legíveis em 390px. Cartões de métrica
-     e cartão de saldo com texto centralizado. */
-  .st-key-nav_principal {{ background:transparent !important;
-    border-top:none !important; backdrop-filter:none !important;
-    -webkit-backdrop-filter:none !important; }}
-  .st-key-nav_principal div[data-testid="stButtonGroup"]
-    [role="radiogroup"] {{ background:#2B2F33 !important;
-    border-radius:999px !important; padding:6px !important;
-    gap:2px !important; box-shadow:0 8px 24px rgba(0,0,0,.28);
-    box-sizing:border-box; }}
-  .st-key-nav_principal div[data-testid="stButtonGroup"] button {{
-    background:transparent !important; color:#FFFFFF !important;
-    border:none !important; border-radius:999px !important;
-    min-height:56px !important; height:56px;
-    align-items:center !important; justify-content:center !important;
-    box-shadow:none !important; }}
-  .st-key-nav_principal div[data-testid="stButtonGroup"]
-    button::before {{ width:22px !important; height:22px !important;
-    color:#FFFFFF; }}
-  .st-key-nav_principal div[data-testid="stButtonGroup"]
-    button[aria-checked="true"] {{ background:#5A6068 !important;
-    color:#FFFFFF !important; border:none !important; }}
-  .st-key-nav_principal div[data-testid="stButtonGroup"] button p {{
-    color:#FFFFFF !important; text-align:center !important; }}
   /* Botões principais e segmentados internos em pílula. */
   .stButton button, .stDownloadButton button {{
     border-radius:999px !important; }}
@@ -8926,6 +8899,125 @@ def _css_tema_bruto(escuro=False):
   .cartao-saldo {{ text-align:center !important; }}
   .cartao-saldo .rotulo, .cartao-saldo .valor,
   .cartao-saldo .detalhe {{ text-align:center !important; }}
+
+  /* ===== Responsividade automática 29/12 =====
+     Por largura da tela, não por modelo: 320 a 430px de
+     celular, tablet e desktop com largura de leitura máxima.
+     Fonte nativa do aparelho (SF no iPhone, Roboto no
+     Android): legível, diacríticos pt-BR, números tabulares
+     via font-variant-numeric, zero rede e zero rastreio —
+     melhor que baixar Inter/Manrope para este aplicativo. */
+  html, body, [class*="css"], button, input, select, textarea,
+  [data-testid="stMarkdownContainer"] p {{
+    font-family:system-ui, -apple-system, BlinkMacSystemFont,
+      "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif
+      !important;
+    -webkit-font-smoothing:antialiased;
+    text-rendering:optimizeLegibility; }}
+  body, p, li {{ letter-spacing:0; }}
+  .st-key-cabecalho_app h1 {{
+    font-size:clamp(1rem, 5.2vw, 1.25rem) !important;
+    white-space:nowrap; overflow:visible; text-overflow:clip; }}
+  /* Navegação: 5 células iguais; ativo é quadrado de cantos
+     arredondados que preenche a célula com respiro interno,
+     acompanhando ícone e rótulo, sem cobrir vizinhos. */
+  .st-key-nav_principal div[data-testid="stButtonGroup"]
+    [role="radiogroup"] {{ display:grid !important;
+    grid-template-columns:.8fr 1.25fr .9fr 1.35fr .7fr !important;
+    border-radius:24px !important; padding:6px !important;
+    gap:4px !important; width:100%; box-sizing:border-box; }}
+  .st-key-nav_principal div[data-testid="stButtonGroup"] button {{
+    border-radius:16px !important; width:100% !important;
+    min-width:0 !important; padding:6px 2px !important;
+    box-sizing:border-box; overflow:hidden; }}
+  .st-key-nav_principal div[data-testid="stButtonGroup"]
+    button[aria-checked="true"] {{ border-radius:16px !important; }}
+  .st-key-nav_principal div[data-testid="stButtonGroup"] button p {{
+    font-size:clamp(.58rem, 2.9vw, .8rem) !important;
+    line-height:1.15 !important; white-space:nowrap !important;
+    overflow:visible !important; text-overflow:clip !important;
+    letter-spacing:-.01em; }}
+  /* Segmentados internos no mesmo estilo, sempre visíveis:
+     trilho com borda, inativo legível, ativo destacado. */
+  div[data-testid="stButtonGroup"]:not(.st-key-nav_principal *)
+    [role="radiogroup"],
+  div[data-testid="stSegmentedControl"] > div {{
+    background:var(--trilho) !important;
+    border:1px solid var(--borda) !important;
+    border-radius:999px !important; padding:4px !important;
+    gap:4px !important; box-sizing:border-box;
+    overflow-x:auto !important; scrollbar-width:none;
+    max-width:100%; }}
+  div[data-testid="stButtonGroup"] button,
+  div[data-testid="stSegmentedControl"] button {{
+    background:transparent !important;
+    color:var(--texto) !important;
+    border:1px solid transparent !important;
+    border-radius:999px !important; min-height:44px !important;
+    padding:8px clamp(10px, 3.5vw, 18px) !important;
+    font-weight:650 !important; box-shadow:none !important;
+    flex:0 0 auto !important; width:auto !important; }}
+  div[data-testid="stButtonGroup"] button[aria-checked="true"],
+  div[data-testid="stButtonGroup"] button[aria-pressed="true"],
+  div[data-testid="stSegmentedControl"]
+    button[aria-checked="true"],
+  div[data-testid="stSegmentedControl"]
+    button[aria-pressed="true"] {{
+    background:var(--primaria) !important;
+    border-color:var(--primaria) !important;
+    color:#FFFFFF !important; }}
+  div[data-testid="stButtonGroup"] button p,
+  div[data-testid="stSegmentedControl"] button p {{
+    color:inherit !important; white-space:nowrap !important; }}
+  /* Campos, seletores e busca visíveis nos dois temas:
+     fundo, borda, texto e placeholder com contraste AA. */
+  div[data-testid="stTextInputRootElement"],
+  .react-aria-ComboBox > div, .react-aria-DateField > div,
+  div[data-baseweb="select"] > div,
+  div[data-baseweb="textarea"],
+  div[data-baseweb="input"] {{
+    background:var(--superficie) !important;
+    border:1px solid var(--suave) !important;
+    border-radius:14px !important; color:var(--texto) !important;
+    min-height:48px; box-sizing:border-box; }}
+  div[data-testid="stTextInput"] input,
+  div[data-testid="stNumberInput"] input,
+  div[data-testid="stDateInput"] input,
+  div[data-testid="stSelectbox"] input,
+  div[data-baseweb="textarea"] textarea {{
+    color:var(--texto) !important; background:transparent
+    !important; }}
+  input::placeholder, textarea::placeholder {{
+    color:var(--suave) !important; opacity:1 !important; }}
+  div[data-testid="stSelectbox"] svg,
+  div[data-baseweb="select"] svg {{ fill:var(--texto) !important;
+    color:var(--texto) !important; }}
+  /* Grade fluida: métricas e colunas refluiem sem espremer. */
+  [data-testid="stMetric"] {{ min-width:0 !important; }}
+  [data-testid="stMetricValue"] {{
+    font-size:clamp(.95rem, 4.6vw, 1.35rem) !important;
+    white-space:nowrap; }}
+  [data-testid="stMetricLabel"] p {{
+    font-size:clamp(.78rem, 3.6vw, .95rem) !important;
+    white-space:nowrap; }}
+  .cartao-saldo .valor {{
+    font-size:clamp(1.7rem, 9vw, 2.6rem) !important; }}
+  @media (max-width:360px) {{
+    :root {{ --margem:max(12px, env(safe-area-inset-left));
+      --margem-dir:max(12px, env(safe-area-inset-right)); }}
+    .st-key-nav_principal div[data-testid="stButtonGroup"]
+      button p {{ font-size:.6rem !important;
+      letter-spacing:-.03em; }}
+    .st-key-nav_principal div[data-testid="stButtonGroup"]
+      button::before {{ width:20px !important;
+      height:20px !important; }}
+    [data-testid="stMetricValue"] {{
+      font-size:.92rem !important; }}
+    .cartao-saldo {{ padding:20px 14px !important; }}
+  }}
+  @media (min-width:481px) and (max-width:900px) {{
+    .block-container {{ max-width:760px !important; }}
+  }}
 {bloco_preto}
 </style>
 """
@@ -10896,7 +10988,7 @@ def aba_visao(lancamentos, ano, mes):
 
     # Sem atalhos para as outras abas aqui: a navegação
     # inferior já faz isso; repetir era "duas vezes isso".
-    st.subheader("Vencimentos pendentes")
+    st.subheader("Próximos vencimentos")
     hoje = date.today()
     pendentes = [l for l in lancamentos
                  if l["tipo"] == "despesa"
@@ -10905,14 +10997,20 @@ def aba_visao(lancamentos, ano, mes):
     if not pendentes:
         st.caption("Nenhuma despesa pendente. Contas vencidas e "
                    "não pagas também apareceriam aqui.")
+    mostrar_todos_venc = bool(
+        st.session_state.get("vencimentos_todos"))
     if len(pendentes) > 5:
-        st.caption(f"Mostrando 5 de {len(pendentes)} pendentes.")
+        exibidos_venc = (len(pendentes) if mostrar_todos_venc
+                         else 5)
+        st.caption(f"Mostrando {exibidos_venc} de "
+                   f"{len(pendentes)} pendentes.")
     # Vencimentos são só leitura aqui (ordem do dono: não
     # precisam ser clicáveis): título, data e valor em linhas
     # estáticas, sem botão nem chevron. Editar continua em
     # Lançamentos e Planejamento, onde já existe.
     linhas_venc = []
-    for lanc in pendentes[:5]:
+    for lanc in (pendentes if mostrar_todos_venc
+                 else pendentes[:5]):
         data_lanc = date.fromisoformat(str(lanc["data"])[:10])
         dias = (data_lanc - hoje).days
         quando = ("hoje" if dias == 0 else "amanhã" if dias == 1
@@ -10935,6 +11033,14 @@ def aba_visao(lancamentos, ano, mes):
             "classe_valor": ("negativo" if dias < 0 else
                              "alerta" if dias <= 2 else "")})
     _lista_compacta(linhas_venc)
+    if len(pendentes) > 5:
+        rotulo_venc = ("Ver menos" if mostrar_todos_venc
+                       else f"Ver todos ({len(pendentes)})")
+        if st.button(rotulo_venc, key="vencimentos_expandir",
+                     use_container_width=True):
+            st.session_state["vencimentos_todos"] = (
+                not mostrar_todos_venc)
+            st.rerun()
 
     _alertas_inicio(lancamentos, ano, mes, mostra,
                     ja_exibidos=1 if (tem_saldos and
