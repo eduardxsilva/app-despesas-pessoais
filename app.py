@@ -6655,7 +6655,7 @@ def css_tema(escuro=False):
   .stApp {{ background:var(--fundo); color:var(--texto); }}
   .block-container {{ max-width:880px; margin:0 auto;
     padding:calc(16px + env(safe-area-inset-top)) var(--margem-dir)
-            calc(56px + env(safe-area-inset-bottom)) var(--margem);
+            calc(104px + env(safe-area-inset-bottom)) var(--margem);
     overflow-x:clip; }}
   header[data-testid="stHeader"] {{ background:transparent; }}
   footer {{ visibility:hidden; }}
@@ -7054,9 +7054,12 @@ def css_tema(escuro=False):
   .st-key-cabecalho_app h1 {{ white-space:nowrap; overflow:hidden;
     text-overflow:ellipsis; }}
   @media (max-width:480px) {{
-    .block-container {{ padding-bottom:calc(96px + env(safe-area-inset-bottom)); }}
+    .block-container {{ padding-bottom:calc(144px + env(safe-area-inset-bottom)); }}
+    /* Botões acima do overlay "Manage app" do Streamlit Cloud
+       (canto inferior direito, só p/ dono logado): a barra segue
+       ancorada na base, os botões sobem 64px. */
     .st-key-nav_principal {{ padding:6px 12px
-      calc(6px + env(safe-area-inset-bottom)); }}
+      calc(64px + env(safe-area-inset-bottom)); }}
     .st-key-cabecalho_app [data-testid="stImage"] img {{
       width:36px !important; height:36px !important; }}
     .st-key-cabecalho_app h1 {{ font-size:1.05rem !important; }}

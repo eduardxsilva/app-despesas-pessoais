@@ -24,7 +24,7 @@ for escuro in (False, True):
     ok(f"{tema}: coluna sem min-width que estoura", "min-width:0 !important" in css)
     ok(f"{tema}: sem overflow clip mascarando", "overflow-x:visible" in css)
     ok(f"{tema}: cabeçalho compacto", ".st-key-cabecalho_app .stButton > button" in css and "min-height:40px" in css)
-    ok(f"{tema}: respiro fim de página mobile", "96px + env(safe-area-inset-bottom)" in css)
+    ok(f"{tema}: respiro fim de página mobile", "144px + env(safe-area-inset-bottom)" in css and "64px + env(safe-area-inset-bottom)" in css and "104px + env(safe-area-inset-bottom)" in css)
     ok(f"{tema}: título de conta 2 linhas", "-webkit-line-clamp:2" in css)
 fonte = open(os.path.join(RAIZ, "app.py"), encoding="utf-8").read()
 ok("descrição longa removida", "Isto é o valor de" not in fonte)
